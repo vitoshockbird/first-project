@@ -304,6 +304,42 @@ class CatalogDB:
         )
         self.conn.commit()
 
+    def rename_effective_folder(self, partition: str, current_folder: str, new_folder: str) -> int:
+        """Rename (or merge) every item currently displayed under (partition, current_folder) to new_folder.
+
+        Updates both `group_renames` and per-item `review_overrides.folder_override` so items
+        that were previously moved via one-click partition assignment are never left behind.
+        """
+        new_folder = new_folder.strip()
+        if not new_folder or new_folder == current_folder:
+            return 0
+        now = utc_now_iso()
+        records = self.get_effective_records()
+        affected_items = [
+            r
+            for r in records
+            if r["effective_partition"] == partition and r["effective_folder"] == current_folder
+        ]
+        if not affected_items:
+            return 0
+
+        # Update per-item overrides for any item that already has a folder_override or partition_override,
+        # and update group_renames for items still using suggested_folder.
+        for rec in affected_items:
+            rel = rec["relative_path"]
+            ov = self.get_override(rel)
+            if ov and (ov.folder_override or ov.partition_override):
+                ov.folder_override = new_folder
+                ov.updated_at = now
+                self.set_override(ov)
+            else:
+                orig = rec["suggested_folder"]
+                if orig:
+                    self.set_group_rename(orig, new_folder)
+                else:
+                    self.set_override(ReviewOverride(relative_path=rel, folder_override=new_folder, updated_at=now))
+        return len(affected_items)
+
     def list_group_renames(self) -> dict[str, str]:
         rows = self.conn.execute("SELECT original_folder, new_folder FROM group_renames").fetchall()
         return {r["original_folder"]: r["new_folder"] for r in rows}

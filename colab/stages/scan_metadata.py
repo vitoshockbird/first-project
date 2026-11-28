@@ -215,16 +215,39 @@ def save_resized_thumb(img: Image.Image, dest_path: Path, max_side: int, quality
     dest_path.write_bytes(buf.getvalue())
 
 
+def _score_frame_representativeness(frame: Image.Image) -> float:
+    """Quickly score a video frame for sharpness + balanced exposure to pick the best cover frame."""
+    from PIL import ImageFilter, ImageStat
+
+    small = frame.convert("L")
+    small.thumbnail((512, 512), Image.Resampling.BILINEAR)
+    lap = ImageFilter.Kernel((3, 3), (-1, -1, -1, -1, 8, -1, -1, -1, -1), scale=1, offset=128)
+    edges = small.filter(lap)
+    if edges.width > 4 and edges.height > 4:
+        edges = edges.crop((2, 2, edges.width - 2, edges.height - 2))
+    sharp = ImageStat.Stat(edges).stddev[0]
+    mean_luma = ImageStat.Stat(small).mean[0]
+    # Penalize nearly black or blown-out fade-in/fade-out frames
+    exposure_pen = 0.0
+    if mean_luma < 25.0:
+        exposure_pen = (25.0 - mean_luma) * 1.5
+    elif mean_luma > 235.0:
+        exposure_pen = (mean_luma - 235.0) * 1.5
+    return sharp - exposure_pen
+
+
 def extract_mp4_contact_sheet(
     video_path: Path,
     duration_sec: float,
     grid_thumb_path: Path,
     contact_sheet_path: Path,
 ) -> tuple[bool, bool]:
-    """Sample 4 frames across the MP4 (15%, 40%, 65%, 88%) into a 2x2 contact sheet + grid thumb."""
+    """Sample 5 frames across the MP4 (12%, 32%, 52%, 72%, 90%), pick the sharpest
+    representative frame as grid_thumb, and stitch 4 key frames into a 2x2 contact sheet.
+    """
     if not shutil.which("ffmpeg"):
         return False, False
-    ratios = (0.15, 0.40, 0.65, 0.88)
+    ratios = (0.12, 0.32, 0.52, 0.72, 0.90)
     dur = duration_sec if duration_sec > 0.5 else 4.0
     frames: list[Image.Image] = []
     tmp_dir = contact_sheet_path.parent / f".frames_{contact_sheet_path.stem}"
@@ -257,14 +280,21 @@ def extract_mp4_contact_sheet(
         if not frames:
             return False, False
 
-        # Save middle frame as grid thumbnail
-        save_resized_thumb(frames[len(frames) // 2], grid_thumb_path, max_side=256, quality=78)
+        # Pick the sharpest, best-exposed representative frame as the grid cover thumbnail
+        best_frame = max(frames, key=_score_frame_representativeness)
+        save_resized_thumb(best_frame, grid_thumb_path, max_side=256, quality=80)
+
+        # Pick 4 evenly distributed frames (ensuring best_frame is included) for the 2x2 contact sheet
+        if len(frames) >= 5:
+            sheet_frames = [frames[0], best_frame, frames[3], frames[4]]
+        else:
+            sheet_frames = frames[:4]
 
         # Build 2x2 contact sheet (each tile 448x336 -> 896x672 total) for VLM + UI preview
         tile_w, tile_h = 448, 336
         sheet = Image.new("RGB", (tile_w * 2, tile_h * 2), (24, 24, 24))
         positions = ((0, 0), (tile_w, 0), (0, tile_h), (tile_w, tile_h))
-        for idx, frame in enumerate(frames[:4]):
+        for idx, frame in enumerate(sheet_frames[:4]):
             tile = ImageOps.contain(frame, (tile_w, tile_h), Image.Resampling.LANCZOS)
             ox = positions[idx][0] + (tile_w - tile.width) // 2
             oy = positions[idx][1] + (tile_h - tile.height) // 2

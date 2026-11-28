@@ -14,7 +14,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
+import hashlib
 from pathlib import Path
+import shutil
+import subprocess
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -526,6 +529,52 @@ class PhotoOrganizerWorkbench:
             self._append_log(f"[審核] 已設定本機原圖預覽備援目錄：{chosen}")
             self._on_media_select()
 
+    def _extract_local_mp4_preview(self, video_path: Path, cache_path: Path) -> Path | None:
+        """Extract a representative MP4 preview locally (ffmpeg or cv2) when cloud sheet is missing."""
+        if cache_path.exists():
+            return cache_path
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        if shutil.which("ffmpeg"):
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-ss",
+                        "1.5",
+                        "-i",
+                        str(video_path),
+                        "-frames:v",
+                        "1",
+                        "-q:v",
+                        "4",
+                        str(cache_path),
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+                if cache_path.exists():
+                    return cache_path
+            except Exception:
+                pass
+        try:
+            import cv2  # type: ignore
+
+            cap = cv2.VideoCapture(str(video_path))
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            target_idx = max(0, total_frames // 3)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+            ok, frame = cap.read()
+            cap.release()
+            if ok and frame is not None:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                Image.fromarray(rgb).save(cache_path, format="JPEG", quality=82)
+                return cache_path
+        except Exception:
+            pass
+        return None
+
     def _load_thumb_photo(self, rec: dict[str, Any] | None, max_w: int = 340, max_h: int = 230) -> ImageTk.PhotoImage | None:
         if not rec or not self.active_review_dir:
             return None
@@ -536,15 +585,29 @@ class PhotoOrganizerWorkbench:
                 candidate_paths.append(self.active_review_dir / rel)
 
         # Local fallback when cloud thumbs are absent (e.g. older batch or offline preview)
+        fallback_dirs: list[Path] = []
+        if self.local_fallback_source_dir:
+            fallback_dirs.append(self.local_fallback_source_dir)
+        src_text = self.source_dir_var.get().strip()
+        if src_text:
+            fallback_dirs.append(Path(src_text))
+
         if rec.get("media_type") == "photo":
-            fallback_dirs: list[Path] = []
-            if self.local_fallback_source_dir:
-                fallback_dirs.append(self.local_fallback_source_dir)
-            src_text = self.source_dir_var.get().strip()
-            if src_text:
-                fallback_dirs.append(Path(src_text))
             for fb_dir in fallback_dirs:
                 candidate_paths.append(fb_dir / rec["relative_path"])
+        elif rec.get("media_type") == "video":
+            stem = hashlib.sha1(rec["relative_path"].encode("utf-8")).hexdigest()[:16]
+            local_mp4_thumb = self.active_review_dir / "thumbs" / "local_mp4" / f"{stem}.jpg"
+            if local_mp4_thumb.exists():
+                candidate_paths.append(local_mp4_thumb)
+            else:
+                for fb_dir in fallback_dirs:
+                    vid_file = fb_dir / rec["relative_path"]
+                    if vid_file.exists():
+                        extracted = self._extract_local_mp4_preview(vid_file, local_mp4_thumb)
+                        if extracted:
+                            candidate_paths.append(extracted)
+                        break
 
         for p in candidate_paths:
             if p.exists() and p.is_file():
@@ -607,13 +670,13 @@ class PhotoOrganizerWorkbench:
         if not sel:
             messagebox.showwarning("未選擇資料夾", "請先在左側點選一個資料夾節點。")
             return
-        _part_key, current_folder = self.tree_node_filter.get(sel[0], ("", ""))
+        part_key, current_folder = self.tree_node_filter.get(sel[0], ("", ""))
         if not current_folder:
             messagebox.showinfo("提示", "請點選資料夾子節點（📁），而非最外層分區。")
             return
 
         new_name = simpledialog.askstring(
-            "整群資料夾改名",
+            "整群資料夾改名（輸入同名資料夾可直接合併）",
             f"請輸入新的資料夾名稱（原名稱：{current_folder}）：",
             initialvalue=current_folder,
             parent=self.root,
@@ -621,21 +684,16 @@ class PhotoOrganizerWorkbench:
         if not new_name or new_name.strip() == current_folder:
             return
 
-        # Map back to original suggested_folder keys covered by current_folder
-        orig_folders = {
-            r["suggested_folder"]
-            for r in self.review_records
-            if r["effective_folder"] == current_folder
-        }
         with CatalogDB(self.active_review_dir / FILE_CATALOG_DB) as db:
-            for orig in orig_folders:
-                db.set_group_rename(orig, new_name.strip())
+            moved_count = db.rename_effective_folder(part_key, current_folder, new_name.strip())
             db.export_overrides_json(self.active_review_dir / FILE_REVIEW_OVERRIDES)
             self.review_records = db.get_effective_records()
 
         self.review_by_path = {r["relative_path"]: r for r in self.review_records}
         self._rebuild_partition_tree()
-        self._append_log(f"[審核] 已將整群資料夾「{current_folder}」改名為「{new_name.strip()}」。")
+        self._append_log(
+            f"[審核] 已將「{current_folder}」（共 {moved_count} 筆）改名／合併至「{new_name.strip()}」。"
+        )
 
     @staticmethod
     def _quarter_folder_for_record(rec: dict[str, Any]) -> str:
@@ -704,12 +762,30 @@ class PhotoOrganizerWorkbench:
         )
 
         folder_map: dict[str, str] = {}
+        auto_quarter_option = "（依各照片拍攝時間自動歸入對應季度）"
+
         if target_partition == "life_quarter":
-            # Auto-place each item into its own {YYYY}_Q{1..4}_生活紀錄 by taken_at
-            for rel in selected:
-                rec = self.review_by_path.get(rel, {})
-                folder_map[rel] = self._quarter_folder_for_record(rec)
-        elif target_partition in ("event_place", "vehicle_history", "family_issues"):
+            # Always let user pick an existing subfolder if any exist (or auto-assign by date, or type new)
+            if existing_in_target:
+                choices = existing_in_target + [auto_quarter_option]
+                chosen_folder = self._choose_target_folder_dialog(
+                    title="選擇目標資料夾（季度生活紀錄）",
+                    prompt="請選擇要移入的既有子資料夾、自動依季度分派，或直接輸入新資料夾名稱：",
+                    existing_folders=choices,
+                    default_value=existing_in_target[0],
+                )
+                if not chosen_folder:
+                    return
+                if chosen_folder == auto_quarter_option:
+                    for rel in selected:
+                        folder_map[rel] = self._quarter_folder_for_record(self.review_by_path.get(rel, {}))
+                else:
+                    for rel in selected:
+                        folder_map[rel] = chosen_folder
+            else:
+                for rel in selected:
+                    folder_map[rel] = self._quarter_folder_for_record(self.review_by_path.get(rel, {}))
+        elif target_partition in ("event_place", "vehicle_history", "family_issues", "cull_burst"):
             first_rec = self.review_by_path.get(selected[0], {})
             ts = first_rec.get("taken_at") or ""
             ym = ts[:7] if len(ts) >= 7 else "未定日期"
@@ -720,12 +796,15 @@ class PhotoOrganizerWorkbench:
                 default_folder = f"歷代愛車/{ts[:4] if len(ts) >= 4 else '未定年份'}_自訂車款"
             elif target_partition == "family_issues":
                 default_folder = f"family_issues/{ym}_人工標記"
+            elif target_partition == "cull_burst":
+                gid = first_rec.get("burst_group_id") or "manual"
+                default_folder = f"淘汰預覽/連拍淘汰/{gid}"
             else:
                 default_folder = f"{ymd}_自訂事件"
 
             chosen_folder = self._choose_target_folder_dialog(
                 title=f"選擇目標資料夾（{PARTITION_LABELS_ZH.get(target_partition, target_partition)}）",
-                prompt="請從下拉清單選擇既有資料夾，或直接輸入新的資料夾名稱：",
+                prompt="請從下拉清單選擇既有子資料夾，或直接輸入新的資料夾名稱：",
                 existing_folders=existing_in_target,
                 default_value=default_folder,
             )
@@ -733,14 +812,21 @@ class PhotoOrganizerWorkbench:
                 return
             for rel in selected:
                 folder_map[rel] = chosen_folder
-        elif target_partition == "cull_burst":
-            for rel in selected:
-                rec = self.review_by_path.get(rel, {})
-                gid = rec.get("burst_group_id") or "manual"
-                folder_map[rel] = f"淘汰預覽/連拍淘汰/{gid}"
         elif target_partition == "manual_trash":
-            for rel in selected:
-                folder_map[rel] = "人工待刪隔離"
+            if len(existing_in_target) > 1:
+                chosen_folder = self._choose_target_folder_dialog(
+                    title="選擇目標資料夾（人工待刪隔離）",
+                    prompt="請選擇既有的待刪子資料夾或輸入新名稱：",
+                    existing_folders=existing_in_target,
+                    default_value=existing_in_target[0],
+                )
+                if not chosen_folder:
+                    return
+                for rel in selected:
+                    folder_map[rel] = chosen_folder
+            else:
+                for rel in selected:
+                    folder_map[rel] = existing_in_target[0] if existing_in_target else "人工待刪隔離"
 
         with CatalogDB(self.active_review_dir / FILE_CATALOG_DB) as db:
             db.bulk_set_partition(selected, target_partition, folder_map=folder_map)
