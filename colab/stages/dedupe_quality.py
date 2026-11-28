@@ -117,7 +117,7 @@ def _parse_dt(ts: str) -> datetime | None:
 
 def _compare_thumb_path(working_dir: Path, relative_path: str) -> tuple[str, Path]:
     stem = hashlib.sha1(relative_path.encode("utf-8")).hexdigest()[:16]
-    rel = f"{DIR_THUMBS_COMPARE}/{stem}.webp"
+    rel = f"{DIR_THUMBS_COMPARE}/{stem}.jpg"
     return rel, working_dir / rel
 
 

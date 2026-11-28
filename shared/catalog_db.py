@@ -259,12 +259,21 @@ class CatalogDB:
         )
         self.conn.commit()
 
-    def bulk_set_partition(self, relative_paths: list[str], new_partition: str, note: str = "") -> None:
+    def bulk_set_partition(
+        self,
+        relative_paths: list[str],
+        new_partition: str,
+        note: str = "",
+        folder_map: dict[str, str] | None = None,
+    ) -> None:
         now = utc_now_iso()
+        folder_map = folder_map or {}
         for rel in relative_paths:
             existing = self.get_override(rel)
             ov = existing or ReviewOverride(relative_path=rel)
             ov.partition_override = new_partition
+            if rel in folder_map and folder_map[rel]:
+                ov.folder_override = folder_map[rel]
             if note:
                 ov.note = note
             ov.updated_at = now

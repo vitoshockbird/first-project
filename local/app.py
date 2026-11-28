@@ -13,13 +13,14 @@ Two tabs:
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageOps, ImageTk
 
 from local.batch_builder import generate_batch_id, scan_source_folder
 from local.config import DEFAULT_STATE_DIR, LocalConfig, load_config, save_config
@@ -59,6 +60,7 @@ class PhotoOrganizerWorkbench:
         # Review workbench state
         self.active_review_dir: Path | None = None
         self.active_review_batch_id: str = ""
+        self.local_fallback_source_dir: Path | None = None
         self.review_records: list[dict[str, Any]] = []
         self.review_by_path: dict[str, dict[str, Any]] = {}
         self.tree_node_filter: dict[str, tuple[str, str]] = {}  # iid -> (partition, folder_or_empty)
@@ -186,6 +188,7 @@ class PhotoOrganizerWorkbench:
             side=tk.LEFT, padx=(0, 12)
         )
         ttk.Button(top, text="開啟審核目錄...", command=self._on_open_local_review_dir).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(top, text="指定本機原圖備援...", command=self._on_choose_fallback_source).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(top, text="儲存並同步修改回雲端", command=self._on_sync_overrides_to_cloud).pack(side=tk.RIGHT)
 
         # Main 3-pane PanedWindow
@@ -516,21 +519,42 @@ class PhotoOrganizerWorkbench:
                 ),
             )
 
+    def _on_choose_fallback_source(self) -> None:
+        chosen = filedialog.askdirectory(title="選擇本機原圖資料夾（雲端縮圖缺失時自動顯示預覽）")
+        if chosen:
+            self.local_fallback_source_dir = Path(chosen)
+            self._append_log(f"[審核] 已設定本機原圖預覽備援目錄：{chosen}")
+            self._on_media_select()
+
     def _load_thumb_photo(self, rec: dict[str, Any] | None, max_w: int = 340, max_h: int = 230) -> ImageTk.PhotoImage | None:
         if not rec or not self.active_review_dir:
             return None
+        candidate_paths: list[Path] = []
         for key in ("compare_thumb_rel", "contact_sheet_rel", "grid_thumb_rel"):
             rel = rec.get(key)
             if rel:
-                p = self.active_review_dir / rel
-                if p.exists():
-                    try:
-                        with Image.open(p) as im:
-                            im = im.convert("RGB")
-                            im.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
-                            return ImageTk.PhotoImage(im)
-                    except Exception:
-                        continue
+                candidate_paths.append(self.active_review_dir / rel)
+
+        # Local fallback when cloud thumbs are absent (e.g. older batch or offline preview)
+        if rec.get("media_type") == "photo":
+            fallback_dirs: list[Path] = []
+            if self.local_fallback_source_dir:
+                fallback_dirs.append(self.local_fallback_source_dir)
+            src_text = self.source_dir_var.get().strip()
+            if src_text:
+                fallback_dirs.append(Path(src_text))
+            for fb_dir in fallback_dirs:
+                candidate_paths.append(fb_dir / rec["relative_path"])
+
+        for p in candidate_paths:
+            if p.exists() and p.is_file():
+                try:
+                    with Image.open(p) as im:
+                        im = ImageOps.exif_transpose(im).convert("RGB")
+                        im.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+                        return ImageTk.PhotoImage(im)
+                except Exception:
+                    continue
         return None
 
     def _on_media_select(self, _event=None) -> None:
@@ -613,6 +637,56 @@ class PhotoOrganizerWorkbench:
         self._rebuild_partition_tree()
         self._append_log(f"[審核] 已將整群資料夾「{current_folder}」改名為「{new_name.strip()}」。")
 
+    @staticmethod
+    def _quarter_folder_for_record(rec: dict[str, Any]) -> str:
+        ts = rec.get("taken_at") or ""
+        if ts:
+            try:
+                dt = datetime.fromisoformat(ts)
+                q = (dt.month - 1) // 3 + 1
+                return f"{dt.year}_Q{q}_生活紀錄"
+            except ValueError:
+                pass
+        return "未定年份_生活紀錄"
+
+    def _choose_target_folder_dialog(
+        self,
+        title: str,
+        prompt: str,
+        existing_folders: list[str],
+        default_value: str,
+    ) -> str | None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title(title)
+        dlg.geometry("460x155")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        result: dict[str, str | None] = {"value": None}
+        frame = ttk.Frame(dlg, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(frame, text=prompt, wraplength=430).pack(anchor=tk.W, pady=(0, 8))
+        var = tk.StringVar(value=default_value)
+        combo = ttk.Combobox(frame, textvariable=var, values=existing_folders, width=54)
+        combo.pack(fill=tk.X, pady=(0, 12))
+        combo.focus_set()
+
+        btns = ttk.Frame(frame)
+        btns.pack(fill=tk.X)
+
+        def on_ok() -> None:
+            val = var.get().strip()
+            if val:
+                result["value"] = val
+            dlg.destroy()
+
+        ttk.Button(btns, text="確定", command=on_ok).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side=tk.RIGHT)
+        dlg.bind("<Return>", lambda _e: on_ok())
+        self.root.wait_window(dlg)
+        return result["value"]
+
     def _on_bulk_move_partition(self, target_partition: str) -> None:
         if not self.active_review_dir:
             return
@@ -621,15 +695,62 @@ class PhotoOrganizerWorkbench:
             messagebox.showwarning("未選取媒體", "請先在中間清單選取一筆或多筆媒體。")
             return
 
+        existing_in_target = sorted(
+            {
+                r["effective_folder"]
+                for r in self.review_records
+                if r["effective_partition"] == target_partition and r.get("effective_folder")
+            }
+        )
+
+        folder_map: dict[str, str] = {}
+        if target_partition == "life_quarter":
+            # Auto-place each item into its own {YYYY}_Q{1..4}_生活紀錄 by taken_at
+            for rel in selected:
+                rec = self.review_by_path.get(rel, {})
+                folder_map[rel] = self._quarter_folder_for_record(rec)
+        elif target_partition in ("event_place", "vehicle_history", "family_issues"):
+            first_rec = self.review_by_path.get(selected[0], {})
+            ts = first_rec.get("taken_at") or ""
+            ym = ts[:7] if len(ts) >= 7 else "未定日期"
+            ymd = ts[:10] if len(ts) >= 10 else "未定日期"
+            if existing_in_target:
+                default_folder = existing_in_target[0]
+            elif target_partition == "vehicle_history":
+                default_folder = f"歷代愛車/{ts[:4] if len(ts) >= 4 else '未定年份'}_自訂車款"
+            elif target_partition == "family_issues":
+                default_folder = f"family_issues/{ym}_人工標記"
+            else:
+                default_folder = f"{ymd}_自訂事件"
+
+            chosen_folder = self._choose_target_folder_dialog(
+                title=f"選擇目標資料夾（{PARTITION_LABELS_ZH.get(target_partition, target_partition)}）",
+                prompt="請從下拉清單選擇既有資料夾，或直接輸入新的資料夾名稱：",
+                existing_folders=existing_in_target,
+                default_value=default_folder,
+            )
+            if not chosen_folder:
+                return
+            for rel in selected:
+                folder_map[rel] = chosen_folder
+        elif target_partition == "cull_burst":
+            for rel in selected:
+                rec = self.review_by_path.get(rel, {})
+                gid = rec.get("burst_group_id") or "manual"
+                folder_map[rel] = f"淘汰預覽/連拍淘汰/{gid}"
+        elif target_partition == "manual_trash":
+            for rel in selected:
+                folder_map[rel] = "人工待刪隔離"
+
         with CatalogDB(self.active_review_dir / FILE_CATALOG_DB) as db:
-            db.bulk_set_partition(selected, target_partition)
+            db.bulk_set_partition(selected, target_partition, folder_map=folder_map)
             db.export_overrides_json(self.active_review_dir / FILE_REVIEW_OVERRIDES)
             self.review_records = db.get_effective_records()
 
         self.review_by_path = {r["relative_path"]: r for r in self.review_records}
         self._rebuild_partition_tree()
         self._append_log(
-            f"[審核] 已將 {len(selected)} 筆媒體一鍵調整至「{PARTITION_LABELS_ZH.get(target_partition, target_partition)}」。"
+            f"[審核] 已將 {len(selected)} 筆媒體一鍵調整至「{PARTITION_LABELS_ZH.get(target_partition, target_partition)}」（資料夾已同步歸位）。"
         )
 
     def _on_sync_overrides_to_cloud(self) -> None:

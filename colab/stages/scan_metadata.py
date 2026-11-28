@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -205,10 +206,13 @@ def _thumb_stem(relative_path: str) -> str:
 
 
 def save_resized_thumb(img: Image.Image, dest_path: Path, max_side: int, quality: int = 80) -> None:
+    """Encode thumbnail to JPEG in memory first, then write bytes cleanly (Drive FUSE safe)."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     copy_img = img.convert("RGB")
     copy_img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-    copy_img.save(dest_path, format="WEBP", quality=quality, method=4)
+    buf = io.BytesIO()
+    copy_img.save(buf, format="JPEG", quality=quality, optimize=True)
+    dest_path.write_bytes(buf.getvalue())
 
 
 def extract_mp4_contact_sheet(
@@ -266,7 +270,9 @@ def extract_mp4_contact_sheet(
             oy = positions[idx][1] + (tile_h - tile.height) // 2
             sheet.paste(tile, (ox, oy))
         contact_sheet_path.parent.mkdir(parents=True, exist_ok=True)
-        sheet.save(contact_sheet_path, format="WEBP", quality=82, method=4)
+        buf = io.BytesIO()
+        sheet.save(buf, format="JPEG", quality=82, optimize=True)
+        contact_sheet_path.write_bytes(buf.getvalue())
         return True, True
     except Exception:
         return False, False
@@ -339,7 +345,7 @@ def run_scan_metadata_stage(
             )
 
         stem = _thumb_stem(item.relative_path)
-        grid_rel = f"{DIR_THUMBS_GRID}/{stem}.webp"
+        grid_rel = f"{DIR_THUMBS_GRID}/{stem}.jpg"
         grid_abs = working_dir / grid_rel
 
         if item.media_type == "photo":
@@ -358,8 +364,8 @@ def run_scan_metadata_stage(
                         im = ImageOps.exif_transpose(im)
                         save_resized_thumb(im, grid_abs, max_side=256, quality=78)
                     item.grid_thumb_rel = grid_rel
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[WARN] Failed to create grid thumb for {item.relative_path}: {exc}")
             else:
                 item.grid_thumb_rel = grid_rel
         else:
@@ -372,7 +378,7 @@ def run_scan_metadata_stage(
             item.taken_at, item.time_source = resolve_taken_at(
                 item.relative_path, mp4_dt, "mp4_meta", item.mtime_iso
             )
-            sheet_rel = f"{DIR_THUMBS_COMPARE}/{stem}_sheet.webp"
+            sheet_rel = f"{DIR_THUMBS_COMPARE}/{stem}_sheet.jpg"
             sheet_abs = working_dir / sheet_rel
             ok_grid, ok_sheet = extract_mp4_contact_sheet(file_path, dur, grid_abs, sheet_abs)
             if ok_grid:
