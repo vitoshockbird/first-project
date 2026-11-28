@@ -339,6 +339,55 @@ def run_batch(
             raise
 
 
+def watch_and_run(
+    drive_project_root: Path,
+    poll_interval_sec: float = 30.0,
+    idle_timeout_minutes: float = 10.0,
+    allow_cpu_yolo: bool = False,
+) -> list[dict]:
+    """Continuously watch Drive incoming/ for READY batches and process them automatically.
+
+    Exits cleanly once no new READY batch appears for `idle_timeout_minutes`,
+    allowing the notebook to safely unassign the GPU runtime and save compute credits.
+    """
+    summaries: list[dict] = []
+    idle_started_at: float | None = None
+    idle_limit_sec = max(0.0, idle_timeout_minutes * 60.0)
+
+    print(
+        f"[Watch Mode] Watching {drive_project_root / DIR_INCOMING} "
+        f"(poll every {poll_interval_sec:.0f}s, idle auto-stop after {idle_timeout_minutes:.1f} min)..."
+    )
+    while True:
+        ready = discover_ready_batches(drive_project_root)
+        if ready:
+            idle_started_at = None
+            for bid in ready:
+                print(f"\n>>> [Watch Mode] Starting batch: {bid}")
+                summary = run_batch(
+                    drive_project_root=drive_project_root,
+                    batch_id=bid,
+                    allow_cpu_yolo=allow_cpu_yolo,
+                )
+                summaries.append(summary)
+                print(f">>> [Watch Mode] Finished batch {bid}: {summary}")
+            continue
+
+        now = time.monotonic()
+        if idle_started_at is None:
+            idle_started_at = now
+            print(f"[Watch Mode] No pending READY batches. Waiting up to {idle_timeout_minutes:.1f} min for new uploads...")
+        elapsed = now - idle_started_at
+        if elapsed >= idle_limit_sec:
+            print(f"[Watch Mode] Idle for {elapsed / 60.0:.1f} min. Stopping watch loop cleanly.")
+            break
+        remaining_min = (idle_limit_sec - elapsed) / 60.0
+        print(f"[Watch Mode] Still idle... ({remaining_min:.1f} min left before auto-stop)")
+        time.sleep(max(1.0, poll_interval_sec))
+
+    return summaries
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run resumable Colab family album & MP4 analysis pipeline.")
     parser.add_argument(

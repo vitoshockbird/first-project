@@ -22,6 +22,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any
+import webbrowser
 
 from PIL import Image, ImageOps, ImageTk
 
@@ -58,7 +59,9 @@ class PhotoOrganizerWorkbench:
 
         self.current_manifest: BatchManifest | None = None
         self.cloud_batches: dict[str, CloudBatchOverview] = {}
+        self.auto_downloaded_batches: set[str] = set()
         self.is_busy = False
+        self._poll_job_id: str | None = None
 
         # Review workbench state
         self.active_review_dir: Path | None = None
@@ -73,6 +76,7 @@ class PhotoOrganizerWorkbench:
         self._build_ui()
         self._refresh_quota_banner()
         self._check_rclone_on_startup()
+        self._schedule_auto_poll(initial=True)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -133,22 +137,48 @@ class PhotoOrganizerWorkbench:
         )
         ttk.Button(up_frame, text="瀏覽...", command=self._on_browse_source).grid(row=0, column=3)
 
+        self.auto_open_colab_var = tk.BooleanVar(value=self.config.auto_open_colab_after_upload)
+
         ttk.Label(up_frame, text="批次 ID:").grid(row=1, column=0, sticky=tk.W, pady=(6, 0), padx=(0, 4))
         ttk.Entry(up_frame, textvariable=self.batch_id_var, width=36).grid(row=1, column=1, sticky=tk.W, pady=(6, 0))
-        ttk.Button(up_frame, text="掃描照片與 MP4", command=self._on_scan_source).grid(row=1, column=2, pady=(6, 0), padx=8)
-        ttk.Button(up_frame, text="上傳批次 + 規則檔至 Drive", command=self._on_upload_batch).grid(row=1, column=3, pady=(6, 0))
+        ttk.Button(up_frame, text="僅掃描預覽", command=self._on_scan_source).grid(row=1, column=2, pady=(6, 0), padx=6)
+        ttk.Button(up_frame, text="一鍵掃描並上傳至 Drive", command=self._on_upload_batch).grid(row=1, column=3, pady=(6, 0))
 
-        ttk.Label(up_frame, textvariable=self.scan_summary_var).grid(row=2, column=0, columnspan=4, sticky=tk.W, pady=(6, 0))
+        opt_row = ttk.Frame(up_frame)
+        opt_row.grid(row=2, column=0, columnspan=4, sticky=tk.EW, pady=(6, 0))
+        ttk.Label(opt_row, textvariable=self.scan_summary_var).pack(side=tk.LEFT)
+        ttk.Button(opt_row, text="開啟 Colab Notebook", command=self._on_open_colab).pack(side=tk.RIGHT, padx=(8, 0))
+        ttk.Checkbutton(
+            opt_row,
+            text="上傳完成自動開啟 Colab",
+            variable=self.auto_open_colab_var,
+            command=self._on_save_config,
+        ).pack(side=tk.RIGHT)
 
         # 3. Cloud Batch Progress & ETA
-        cloud_frame = ttk.LabelFrame(self.tab_batch, text="雲端分析進度與 ETA 監控", padding=8)
+        cloud_frame = ttk.LabelFrame(self.tab_batch, text="雲端分析進度與 ETA 監控（支援背景自動輪詢）", padding=8)
         cloud_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        self.auto_poll_var = tk.BooleanVar(value=self.config.auto_poll_enabled)
+        self.auto_download_var = tk.BooleanVar(value=self.config.auto_download_done_bundle)
 
         bar = ttk.Frame(cloud_frame)
         bar.pack(fill=tk.X, pady=(0, 6))
-        ttk.Button(bar, text="重新整理雲端進度", command=self._on_refresh_batches).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(bar, text="立即重新整理", command=self._on_refresh_batches).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(bar, text="下載輕量審核預覽包並開啟審核", command=self._on_download_and_open_review).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(bar, text="開啟本機既有審核目錄...", command=self._on_open_local_review_dir).pack(side=tk.LEFT)
+        ttk.Button(bar, text="開啟本機既有審核目錄...", command=self._on_open_local_review_dir).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(
+            bar,
+            text=f"每 {self.config.auto_poll_interval_sec} 秒自動輪詢",
+            variable=self.auto_poll_var,
+            command=self._on_toggle_auto_poll,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Checkbutton(
+            bar,
+            text="完成時自動下載審核包",
+            variable=self.auto_download_var,
+            command=self._on_save_config,
+        ).pack(side=tk.LEFT)
 
         cols = ("batch_id", "state", "stage", "progress", "current_item", "eta", "ready", "done")
         self.batch_tree = ttk.Treeview(cloud_frame, columns=cols, show="headings", height=7)
@@ -277,9 +307,10 @@ class PhotoOrganizerWorkbench:
         self.log_text.see(tk.END)
         self.log_text.configure(state=tk.DISABLED)
 
-    def _run_in_background(self, task_name: str, fn) -> None:
+    def _run_in_background(self, task_name: str, fn, silent: bool = False) -> None:
         if self.is_busy:
-            messagebox.showinfo("執行中", "目前已有背景任務執行中，請稍候完成。")
+            if not silent:
+                messagebox.showinfo("執行中", "目前已有背景任務執行中，請稍候完成。")
             return
         self.is_busy = True
 
@@ -288,7 +319,8 @@ class PhotoOrganizerWorkbench:
                 fn()
             except Exception as exc:
                 self.log_async(f"[錯誤] {task_name}: {exc}")
-                self.root.after(0, lambda err=str(exc): messagebox.showerror(task_name, err))
+                if not silent:
+                    self.root.after(0, lambda err=str(exc): messagebox.showerror(task_name, err))
             finally:
                 self.is_busy = False
                 self.root.after(0, self._refresh_quota_banner)
@@ -317,8 +349,69 @@ class PhotoOrganizerWorkbench:
         self.config.rclone_remote = self.remote_var.get().strip() or "gdrive"
         self.config.drive_project_root = self.drive_root_var.get().strip().strip("/") or "ColabProjects/PhotoOrganizer"
         self.config.local_review_cache_root = self.cache_root_var.get().strip()
+        self.config.auto_poll_enabled = bool(self.auto_poll_var.get())
+        self.config.auto_download_done_bundle = bool(self.auto_download_var.get())
+        self.config.auto_open_colab_after_upload = bool(self.auto_open_colab_var.get())
         save_config(self.config)
-        self._append_log(f"[設定] 已儲存（Drive 目錄：{self.config.remote_root()}）")
+
+    def _on_open_colab(self) -> None:
+        url = self.config.colab_notebook_url.strip()
+        if url:
+            webbrowser.open(url)
+            self._append_log(f"[Colab] 已在瀏覽器開啟：{url}")
+
+    def _on_toggle_auto_poll(self) -> None:
+        self._on_save_config()
+        if self.auto_poll_var.get():
+            self._append_log(f"[自動監控] 已啟用每 {self.config.auto_poll_interval_sec} 秒自動更新雲端進度。")
+            self._schedule_auto_poll(initial=True)
+        else:
+            if self._poll_job_id is not None:
+                self.root.after_cancel(self._poll_job_id)
+                self._poll_job_id = None
+            self._append_log("[自動監控] 已暫停自動輪詢。")
+
+    def _schedule_auto_poll(self, initial: bool = False) -> None:
+        if self._poll_job_id is not None:
+            self.root.after_cancel(self._poll_job_id)
+            self._poll_job_id = None
+        if not self.auto_poll_var.get():
+            return
+        delay_ms = 2500 if initial else max(10, self.config.auto_poll_interval_sec) * 1000
+        self._poll_job_id = self.root.after(delay_ms, self._auto_poll_tick)
+
+    def _auto_poll_tick(self) -> None:
+        self._poll_job_id = None
+        if not self.auto_poll_var.get():
+            return
+        if not self.is_busy:
+            self._run_poll_once(silent=True)
+        self._schedule_auto_poll(initial=False)
+
+    def _run_poll_once(self, silent: bool = False) -> None:
+        def task() -> None:
+            batches = self.sync_client.list_batches()
+            self.root.after(0, lambda b=batches: self._populate_cloud_batches(b))
+            if not silent:
+                self.log_async(f"已更新雲端批次狀態，共 {len(batches)} 筆。")
+
+            # Auto-download review bundle once when a batch newly reaches DONE
+            if self.auto_download_var.get():
+                cache_root = Path(self.config.local_review_cache_root)
+                for b in batches:
+                    if not b.has_done_flag or b.batch_id in self.auto_downloaded_batches:
+                        continue
+                    local_done_flag = cache_root / b.batch_id / "DONE.flag"
+                    if local_done_flag.exists():
+                        self.auto_downloaded_batches.add(b.batch_id)
+                        continue
+                    self.log_async(f"[自動監控] 偵測到批次 {b.batch_id} 已分析完成，自動背景下載輕量審核包...")
+                    local_dir = self.sync_client.download_review_bundle(b.batch_id, cache_root)
+                    self.auto_downloaded_batches.add(b.batch_id)
+                    self.log_async(f"[完成通知] 批次 {b.batch_id} 審核包已下載至 {local_dir}，可直接切換第 2 分頁開始審核！")
+                    self.root.after(0, self.root.bell)
+
+        self._run_in_background("更新雲端進度", task, silent=silent)
 
     def _on_browse_cache_root(self) -> None:
         chosen = filedialog.askdirectory(title="選擇本機審核快取目錄")
@@ -360,26 +453,28 @@ class PhotoOrganizerWorkbench:
         self._on_save_config()
 
         def task() -> None:
-            manifest = self.current_manifest
-            if manifest is None or manifest.batch_id != self.batch_id_var.get().strip():
-                manifest = scan_source_folder(Path(src), batch_id=self.batch_id_var.get().strip())
-                self.current_manifest = manifest
+            manifest = scan_source_folder(Path(src), batch_id=self.batch_id_var.get().strip())
+            self.current_manifest = manifest
+            gb = manifest.total_bytes / BYTES_PER_GB
+            msg = (
+                f"掃描完成：照片 {manifest.photo_count} 張、MP4 {manifest.video_count} 支，"
+                f"共 {gb:.2f} GB（已自動排除 Android 垃圾暫存檔 {manifest.excluded_trash_count} 筆）。"
+            )
+            self.root.after(0, lambda: self.batch_id_var.set(manifest.batch_id))
+            self.root.after(0, lambda: self.scan_summary_var.set(msg))
+            self.log_async(msg)
             if manifest.total_files == 0:
                 raise RuntimeError("找不到支援的照片或 MP4 檔案。")
             rules_path = Path(self.config.rules_config_path)
             self.sync_client.upload_batch(Path(src), manifest, rules_config_path=rules_path)
+            if self.auto_open_colab_var.get():
+                self.root.after(0, self._on_open_colab)
 
-        self._run_in_background("上傳批次", task)
+        self._run_in_background("一鍵掃描並上傳批次", task)
 
     def _on_refresh_batches(self) -> None:
         self._on_save_config()
-
-        def task() -> None:
-            batches = self.sync_client.list_batches()
-            self.root.after(0, lambda b=batches: self._populate_cloud_batches(b))
-            self.log_async(f"已更新雲端批次狀態，共 {len(batches)} 筆。")
-
-        self._run_in_background("查詢雲端進度", task)
+        self._run_poll_once(silent=False)
 
     def _populate_cloud_batches(self, batches: list[CloudBatchOverview]) -> None:
         self.cloud_batches = {b.batch_id: b for b in batches}

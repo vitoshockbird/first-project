@@ -24,6 +24,11 @@ DEFAULT_STATE_DIR = PROJECT_ROOT / ".state"
 DEFAULT_RULES_PATH = PROJECT_ROOT / FILE_RULES_CONFIG
 
 
+DEFAULT_COLAB_NOTEBOOK_URL = (
+    "https://colab.research.google.com/github/vitoshockbird/first-project/blob/main/colab/photo_pipeline.ipynb"
+)
+
+
 @dataclass
 class LocalConfig:
     """User-configurable settings stored in local config.json (gitignored)."""
@@ -33,6 +38,11 @@ class LocalConfig:
     drive_project_root: str = DEFAULT_DRIVE_PROJECT_ROOT
     local_review_cache_root: str = str(DEFAULT_STATE_DIR / "review_cache")
     rules_config_path: str = str(DEFAULT_RULES_PATH)
+    colab_notebook_url: str = DEFAULT_COLAB_NOTEBOOK_URL
+    auto_poll_enabled: bool = True
+    auto_poll_interval_sec: int = 30
+    auto_download_done_bundle: bool = True
+    auto_open_colab_after_upload: bool = False
     daily_download_warn_gb: float = DEFAULT_DAILY_WARN_GB
     daily_download_soft_cap_gb: float = DEFAULT_DAILY_SOFT_CAP_GB
     rclone_transfers: int = 4
@@ -68,6 +78,15 @@ class LocalConfig:
                 data.get("local_review_cache_root", defaults.local_review_cache_root)
             ),
             rules_config_path=str(data.get("rules_config_path", defaults.rules_config_path)),
+            colab_notebook_url=str(data.get("colab_notebook_url", defaults.colab_notebook_url)),
+            auto_poll_enabled=bool(data.get("auto_poll_enabled", defaults.auto_poll_enabled)),
+            auto_poll_interval_sec=int(data.get("auto_poll_interval_sec", defaults.auto_poll_interval_sec)),
+            auto_download_done_bundle=bool(
+                data.get("auto_download_done_bundle", defaults.auto_download_done_bundle)
+            ),
+            auto_open_colab_after_upload=bool(
+                data.get("auto_open_colab_after_upload", defaults.auto_open_colab_after_upload)
+            ),
             daily_download_warn_gb=float(
                 data.get("daily_download_warn_gb", defaults.daily_download_warn_gb)
             ),
