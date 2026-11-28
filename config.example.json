@@ -1,0 +1,12 @@
+{
+  "rclone_executable": "rclone",
+  "rclone_remote": "gdrive",
+  "drive_project_root": "ColabProjects/PhotoOrganizer",
+  "local_review_cache_root": ".state/review_cache",
+  "rules_config_path": "rules_config.json",
+  "daily_download_warn_gb": 650.0,
+  "daily_download_soft_cap_gb": 700.0,
+  "rclone_transfers": 4,
+  "rclone_checkers": 8,
+  "rclone_bwlimit": ""
+}

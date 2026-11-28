@@ -1,0 +1,93 @@
+{
+  "burst_seconds": 4.0,
+  "hash_diff_threshold": 8,
+  "burst_anchor_max_diff": 12,
+  "near_tie_margin": 5.0,
+  "blur_score_min": 18.0,
+  "enable_other_home_inference": true,
+  "gap_hours_new_trip": 10.0,
+  "min_group_size_for_folder_label": 3,
+  "home_places": [
+    {
+      "name": "住家_1",
+      "lat": 25.114053953731037,
+      "lon": 121.52824428511244,
+      "radius_meters": 250.0
+    },
+    {
+      "name": "住家_2",
+      "lat": 25.113925612447673,
+      "lon": 121.5301914112046,
+      "radius_meters": 250.0
+    }
+  ],
+  "custom_places": [],
+  "vehicle_conf_threshold": 0.35,
+  "vehicle_min_area_ratio": 0.04,
+  "vehicle_neighbor_hours": 12.0,
+  "vehicle_tier3_window_days": 3,
+  "vehicle_tier3_min_series": 3,
+  "vehicle_tier3_min_days": 2,
+  "bike_garage": [
+    {
+      "name": "CBR500R",
+      "aliases": ["cbr500r", "cbr500", "500r"]
+    },
+    {
+      "name": "CB300R",
+      "aliases": ["cb300r", "cb300", "300r"]
+    },
+    {
+      "name": "Gixxer SF250",
+      "aliases": ["gixxer sf250", "gixxer250", "sf250", "gixxer"]
+    },
+    {
+      "name": "SFV650",
+      "aliases": ["sfv650", "gladius", "sfv"]
+    },
+    {
+      "name": "Street Triple 675",
+      "aliases": ["street triple 675", "street triple", "triple 675", "st675"]
+    },
+    {
+      "name": "TVS RR310",
+      "aliases": ["tvs rr310", "rr310", "apache rr310"]
+    },
+    {
+      "name": "Leoncino 250",
+      "aliases": ["leoncino 250", "leoncino250", "leoncino"]
+    }
+  ],
+  "keywords_in_path": ["哭", "摔", "受傷", "跌倒", "撞到", "吵架", "衝突"],
+  "ignore_folder_names": [
+    "dcim",
+    "camera",
+    "photos",
+    "photo",
+    "pictures",
+    "images",
+    "image",
+    "download",
+    "downloads",
+    "screenshots",
+    "screenshot",
+    "incoming",
+    "working",
+    "tmp",
+    "temp",
+    "backup",
+    "misc",
+    "unsorted",
+    "new folder",
+    "新增資料夾",
+    "line",
+    "whatsapp",
+    "messenger",
+    "100apple",
+    "100andro",
+    "100media",
+    "movies",
+    "video",
+    "videos"
+  ]
+}

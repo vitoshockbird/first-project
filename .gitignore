@@ -1,5 +1,72 @@
+# Virtual environments & Python caches
 .venv/
-.env
-credentials.json
+venv/
 __pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local app config, state & temporary files
+config.json
+.state/
+*.db
+*.db-wal
+*.db-shm
+*.tmp
+*.temp
+*.bak
+*.log
+tmp/
+temp/
+.DS_Store
+Thumbs.db
+
+# Credentials, secrets & environment variables
+.env
+.env.*
+!.env.example
+credentials.json
+client_secret*.json
+token.json
+service-account*.json
+secrets/
+*.pem
+*.key
+
+# Model weights & checkpoints
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.ckpt
+*.bin
+*.h5
+*.tflite
+*.gguf
+weights/
+models/
+checkpoints/
+
+# Large photo & media files
+*.raw
+*.cr2
+*.cr3
+*.nef
+*.arw
+*.dng
+*.tif
+*.tiff
+*.psd
+*.heic
+*.heif
+*.bmp
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.mp4
+*.mov
+*.avi
+
 

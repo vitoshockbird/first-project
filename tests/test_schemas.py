@@ -1,0 +1,123 @@
+"""Unit tests for rules_config, SQLite CatalogDB, Android trash filtering, MP4 scanning, and quota tracker."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from local.batch_builder import scan_source_folder
+from local.config import LocalConfig
+from local.transfer_tracker import TransferTracker
+from shared.catalog_db import CatalogDB
+from shared.constants import BYTES_PER_GB, is_android_trash_path
+from shared.rules_config import OrganizerRules, load_rules
+from shared.schemas import MediaItem, ReviewOverride
+
+
+class TestCoreWorkbenchRules(unittest.TestCase):
+    def test_prefilled_rules_config_json(self) -> None:
+        rules_path = Path(__file__).resolve().parent.parent / "rules_config.json"
+        rules = load_rules(rules_path)
+        self.assertEqual(len(rules.home_places), 2)
+        self.assertEqual(rules.home_places[0].name, "住家_1")
+        self.assertAlmostEqual(rules.home_places[0].lat, 25.114053953731037, places=6)
+        self.assertEqual(rules.home_places[0].radius_meters, 250.0)
+        self.assertEqual(rules.home_places[1].name, "住家_2")
+        self.assertEqual(rules.burst_seconds, 4.0)
+        self.assertEqual(rules.hash_diff_threshold, 8)
+        self.assertEqual(rules.near_tie_margin, 5.0)
+        self.assertEqual(rules.blur_score_min, 18.0)
+        self.assertEqual(rules.gap_hours_new_trip, 10.0)
+        bike_names = {b.name for b in rules.bike_garage}
+        for expected in (
+            "CBR500R",
+            "CB300R",
+            "Gixxer SF250",
+            "SFV650",
+            "Street Triple 675",
+            "TVS RR310",
+            "Leoncino 250",
+        ):
+            self.assertIn(expected, bike_names)
+        self.assertIn("哭", rules.keywords_in_path)
+        self.assertIn("衝突", rules.keywords_in_path)
+
+    def test_android_trash_exclusion_and_mp4_support(self) -> None:
+        self.assertTrue(is_android_trash_path("DCIM/.trashed-1700000-IMG_01.jpg"))
+        self.assertTrue(is_android_trash_path("Camera/trashed-video.mp4"))
+        self.assertTrue(is_android_trash_path(".trash/photo.png"))
+        self.assertFalse(is_android_trash_path("Camera/IMG_20261129_100000.jpg"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "phone"
+            (src / "Camera").mkdir(parents=True)
+            (src / ".trash").mkdir(parents=True)
+            (src / "Camera" / "IMG_001.JPG").write_bytes(b"jpg")
+            (src / "Camera" / "VID_002.mp4").write_bytes(b"mp4")
+            (src / "Camera" / ".trashed-12345-IMG.jpg").write_bytes(b"junk")
+            (src / ".trash" / "old.png").write_bytes(b"junk2")
+            (src / "Camera" / "readme.txt").write_text("ignore", encoding="utf-8")
+
+            manifest = scan_source_folder(src, batch_id="family_01")
+            self.assertEqual(manifest.total_files, 2)
+            self.assertEqual(manifest.photo_count, 1)
+            self.assertEqual(manifest.video_count, 1)
+            self.assertEqual(manifest.excluded_trash_count, 2)
+
+    def test_catalog_db_overrides_and_group_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "catalog.db"
+            ov_json = Path(tmp) / "review_overrides.json"
+            with CatalogDB(db_path) as db:
+                db.upsert_items(
+                    [
+                        MediaItem(
+                            relative_path="a/1.jpg",
+                            orig_name="1.jpg",
+                            partition="life_quarter",
+                            suggested_folder="2026_Q4_生活紀錄",
+                            suggested_filename="20261129_客廳_1.jpg",
+                        ),
+                        MediaItem(
+                            relative_path="a/2.jpg",
+                            orig_name="2.jpg",
+                            partition="cull_burst",
+                            suggested_folder="淘汰預覽/連拍淘汰/BURST_0001",
+                            suggested_filename="2.jpg",
+                        ),
+                    ]
+                )
+                db.set_group_rename("2026_Q4_生活紀錄", "2026_Q4_全家出遊")
+                db.bulk_set_partition(["a/2.jpg"], "family_issues", note="手動救回")
+                db.export_overrides_json(ov_json)
+
+                eff = {r["relative_path"]: r for r in db.get_effective_records()}
+                self.assertEqual(eff["a/1.jpg"]["effective_folder"], "2026_Q4_全家出遊")
+                self.assertEqual(eff["a/2.jpg"]["effective_partition"], "family_issues")
+                self.assertEqual(eff["a/2.jpg"]["override_note"], "手動救回")
+
+            # Verify snapshot + re-importing overrides works cleanly
+            snap_path = Path(tmp) / "snap.db"
+            with CatalogDB(db_path) as db:
+                db.snapshot_to(snap_path)
+            with CatalogDB(snap_path) as db2:
+                self.assertEqual(db2.count_items(), 2)
+                self.assertEqual(db2.list_group_renames()["2026_Q4_生活紀錄"], "2026_Q4_全家出遊")
+
+    def test_config_and_quota_tracker(self) -> None:
+        cfg = LocalConfig(rclone_remote="gdrive", drive_project_root="ColabProjects/PhotoOrganizer")
+        self.assertEqual(cfg.remote_incoming("b1"), "gdrive:ColabProjects/PhotoOrganizer/incoming/b1")
+        self.assertEqual(cfg.remote_working("b1"), "gdrive:ColabProjects/PhotoOrganizer/working/b1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = TransferTracker(Path(tmp) / "ledger.json", warn_gb=650.0, soft_cap_gb=700.0)
+            snap = tracker.record_transfer("download", int(660 * BYTES_PER_GB))
+            self.assertTrue(snap.is_download_warning)
+            self.assertFalse(snap.is_download_capped)
+            snap2 = tracker.record_transfer("download", int(50 * BYTES_PER_GB))
+            self.assertTrue(snap2.is_download_capped)
+
+
+if __name__ == "__main__":
+    unittest.main()
