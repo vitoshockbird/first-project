@@ -107,8 +107,9 @@ class RcloneSyncClient:
             return False, str(exc)
 
     def _base_copy_args(self) -> list[str]:
+        exe = self._resolve_rclone_exe() or self.config.rclone_executable
         args = [
-            self.config.rclone_executable,
+            exe,
             "copy",
             f"--transfers={self.config.rclone_transfers}",
             f"--checkers={self.config.rclone_checkers}",
@@ -116,6 +117,7 @@ class RcloneSyncClient:
             "--low-level-retries=10",
             "--stats=5s",
             "--stats-one-line",
+            "--stats-log-level=NOTICE",
         ]
         if self.config.rclone_bwlimit.strip():
             args.append(f"--bwlimit={self.config.rclone_bwlimit.strip()}")
@@ -138,39 +140,49 @@ class RcloneSyncClient:
                 self._log(stripped)
         return proc.wait()
 
-    def _run_capture(self, cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=timeout,
-        )
+    def _run_capture(self, cmd: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            self._log(f"[逾時] 指令執行超過 {timeout} 秒，略過此次查詢：{' '.join(cmd)}")
+            return subprocess.CompletedProcess(cmd, returncode=124, stdout="", stderr="timeout")
 
     def upload_batch(self, source_dir: Path, manifest: BatchManifest, rules_config_path: Path | None = None) -> None:
-        """Upload supported photos/MP4 (excluding Android trash), manifest.json, rules_config.json, and READY.flag."""
+        """Upload exact scanned photos/MP4 via --files-from-raw, then manifest.json, rules_config.json, and READY.flag."""
         remote_batch = self.config.remote_incoming(manifest.batch_id)
         remote_photos = f"{remote_batch}/photos"
-
-        cmd = self._base_copy_args()
-        # Exclude Android trash folders/files at rclone layer as well
-        for excl in (".trash/**", ".trashed/**", ".trashed-*", "trashed-*", ".trash-*"):
-            cmd.extend(["--exclude", excl])
-        for ext in sorted(SUPPORTED_MEDIA_EXTENSIONS):
-            cmd.extend(["--include", f"*{ext}", "--include", f"*{ext.upper()}"])
-        cmd.extend([str(source_dir.resolve()), remote_photos])
-
-        self._log(f"開始上傳批次 {manifest.batch_id} 至 {remote_photos}（支援斷點續傳）...")
-        rc = self._run_streamed(cmd)
-        if rc != 0:
-            raise RuntimeError(f"rclone 上傳失敗（exit code {rc}），再次執行即可斷點續傳。")
-
-        self.tracker.record_transfer("upload", manifest.total_bytes)
+        exe = self._resolve_rclone_exe() or self.config.rclone_executable
 
         with tempfile.TemporaryDirectory(prefix="photo_handoff_") as tmp:
             tmp_dir = Path(tmp)
+            files_list_path = tmp_dir / "files_list.txt"
+            files_list_path.write_text(
+                "\n".join(entry.relative_path for entry in manifest.files) + "\n",
+                encoding="utf-8",
+            )
+
+            # 1. Copy exact manifest files (resumable, zero --include/--exclude ordering conflict)
+            cmd = self._base_copy_args()
+            cmd.extend(["--files-from-raw", str(files_list_path), str(source_dir.resolve()), remote_photos])
+
+            self._log(
+                f"開始上傳批次 {manifest.batch_id}（{manifest.total_files} 個檔案）至 {remote_photos}（支援斷點續傳）..."
+            )
+            rc = self._run_streamed(cmd)
+            if rc != 0:
+                raise RuntimeError(f"rclone 上傳失敗（exit code {rc}），再次執行即可斷點續傳。")
+
+            self.tracker.record_transfer("upload", manifest.total_bytes)
+
+            # 2. Upload manifest.json, rules_config.json, and READY.flag last
             manifest_path = tmp_dir / FILE_MANIFEST
             ready_path = tmp_dir / FILE_READY_FLAG
             write_json_atomic(manifest_path, manifest.to_dict())
@@ -180,35 +192,62 @@ class RcloneSyncClient:
             )
 
             for local_f, remote_name in [(manifest_path, FILE_MANIFEST)]:
-                if self._run_streamed([self.config.rclone_executable, "copyto", str(local_f), f"{remote_batch}/{remote_name}"]) != 0:
+                if self._run_streamed([exe, "copyto", str(local_f), f"{remote_batch}/{remote_name}"]) != 0:
                     raise RuntimeError(f"上傳 {remote_name} 失敗。")
 
             if rules_config_path and rules_config_path.exists():
                 if self._run_streamed(
-                    [self.config.rclone_executable, "copyto", str(rules_config_path), f"{remote_batch}/{FILE_RULES_CONFIG}"]
+                    [exe, "copyto", str(rules_config_path), f"{remote_batch}/{FILE_RULES_CONFIG}"]
                 ) != 0:
                     raise RuntimeError(f"上傳 {FILE_RULES_CONFIG} 失敗。")
 
             if self._run_streamed(
-                [self.config.rclone_executable, "copyto", str(ready_path), f"{remote_batch}/{FILE_READY_FLAG}"]
+                [exe, "copyto", str(ready_path), f"{remote_batch}/{FILE_READY_FLAG}"]
             ) != 0:
                 raise RuntimeError(f"上傳 {FILE_READY_FLAG} 失敗。")
 
         self._log(f"批次 {manifest.batch_id} 上傳完成並已建立 {FILE_READY_FLAG}，可於 Colab 開工分析。")
 
-    def _list_remote_dirs(self, remote_path: str) -> set[str]:
-        proc = self._run_capture([self.config.rclone_executable, "lsf", "--dirs-only", remote_path])
+    def _list_remote_tree_depth2(self, remote_path: str) -> tuple[set[str], set[str]]:
+        """List direct batch folders and depth-2 files in ONE rclone call."""
+        exe = self._resolve_rclone_exe() or self.config.rclone_executable
+        proc = self._run_capture(
+            [exe, "lsf", "-R", "--max-depth", "2", "--retries", "5", "--low-level-retries", "10", remote_path],
+            timeout=90,
+        )
         if proc.returncode != 0:
-            return set()
-        return {line.strip().rstrip("/") for line in proc.stdout.splitlines() if line.strip()}
-
-    def _remote_file_exists(self, remote_file: str) -> bool:
-        proc = self._run_capture([self.config.rclone_executable, "lsf", remote_file])
-        return proc.returncode == 0 and bool(proc.stdout.strip())
+            err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip() and "NOTICE:" not in ln]
+            err_msg = err_lines[-1] if err_lines else f"exit code {proc.returncode}"
+            self._log(f"[警告] 查詢 {remote_path} 失敗：{err_msg}")
+            return set(), set()
+        dirs: set[str] = set()
+        files: set[str] = set()
+        for raw in proc.stdout.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.endswith("/"):
+                top = line.rstrip("/").split("/")[0]
+                if top:
+                    dirs.add(top)
+            else:
+                files.add(line)
+                top = line.split("/")[0]
+                if top:
+                    dirs.add(top)
+        return dirs, files
 
     def _read_remote_json(self, remote_file: str) -> dict | None:
-        proc = self._run_capture([self.config.rclone_executable, "cat", remote_file])
+        exe = self._resolve_rclone_exe() or self.config.rclone_executable
+        proc = self._run_capture(
+            [exe, "cat", "--retries", "5", "--low-level-retries", "10", remote_file],
+            timeout=60,
+        )
         if proc.returncode != 0 or not proc.stdout.strip():
+            if proc.returncode != 0:
+                err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip() and "NOTICE:" not in ln]
+                if err_lines:
+                    self._log(f"[警告] 讀取 {remote_file} 失敗：{err_lines[-1]}")
             return None
         try:
             return json.loads(proc.stdout)
@@ -216,15 +255,20 @@ class RcloneSyncClient:
             return None
 
     def list_batches(self) -> list[CloudBatchOverview]:
-        incoming_ids = self._list_remote_dirs(self.config.remote_incoming())
-        working_ids = self._list_remote_dirs(self.config.remote_working())
+        incoming_ids, incoming_files = self._list_remote_tree_depth2(self.config.remote_incoming())
+        working_ids, working_files = self._list_remote_tree_depth2(self.config.remote_working())
         all_ids = sorted(incoming_ids | working_ids, reverse=True)
 
         results: list[CloudBatchOverview] = []
         for batch_id in all_ids:
-            has_ready = self._remote_file_exists(f"{self.config.remote_incoming(batch_id)}/{FILE_READY_FLAG}")
-            has_done = self._remote_file_exists(f"{self.config.remote_working(batch_id)}/{FILE_DONE_FLAG}")
-            status_raw = self._read_remote_json(f"{self.config.remote_working(batch_id)}/{FILE_STATUS}")
+            has_ready = f"{batch_id}/{FILE_READY_FLAG}" in incoming_files
+            has_done = f"{batch_id}/{FILE_DONE_FLAG}" in working_files
+            has_status = f"{batch_id}/{FILE_STATUS}" in working_files
+            status_raw = (
+                self._read_remote_json(f"{self.config.remote_working(batch_id)}/{FILE_STATUS}")
+                if has_status
+                else None
+            )
             if status_raw:
                 st = BatchStatus.from_dict(status_raw)
                 results.append(

@@ -65,11 +65,11 @@ def select_model_plan(device: str, vram_gb: float, ram_available_gb: float) -> t
         vlm_model = "Qwen/Qwen2.5-VL-7B-Instruct"
         vlm_quant = "bf16"
     elif vram_gb >= 12.0:
-        # T4 (15 GB VRAM) with ~12-13 GB system RAM -> 4-bit 7B or FP16 3B
+        # T4 (14.5-15 GB VRAM) with ~12-13 GB system RAM -> 3B FP16 is fast, clean, and OOM-safe
         batch_size = 12
         yolo_model = "yolo11s.pt"
-        vlm_model = "Qwen/Qwen2.5-VL-7B-Instruct"
-        vlm_quant = "4bit"
+        vlm_model = "Qwen/Qwen2.5-VL-3B-Instruct"
+        vlm_quant = "fp16"
     else:
         batch_size = 8
         yolo_model = "yolo11n.pt"

@@ -46,11 +46,18 @@ class QwenVLBackend(VLMBackend):
     """Auto-selected Qwen2.5-VL (7B BF16 on L4/A100, 7B 4-bit or 3B on T4), cached in Drive models/."""
 
     def __init__(self, model_id: str, quant: str, models_dir: Path) -> None:
+        del models_dir  # Never place HF symlink/mmap safetensors cache directly on Drive FUSE
+        import os
+        import tempfile
         import torch  # type: ignore
         from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration  # type: ignore
 
-        cache_dir = str(models_dir / "hf_cache")
-        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        # Use Colab fast local SSD (/content/hf_cache) to avoid Drive FUSE symlink/safetensors corruption
+        colab_cache = Path("/content/hf_cache")
+        cache_path = colab_cache if (colab_cache.parent.exists() and os.name != "nt") else Path(tempfile.gettempdir()) / "hf_cache"
+        cache_path.mkdir(parents=True, exist_ok=True)
+        cache_dir = str(cache_path)
+
         self.processor = AutoProcessor.from_pretrained(model_id, cache_dir=cache_dir)
 
         load_kwargs: dict[str, Any] = {
@@ -66,6 +73,8 @@ class QwenVLBackend(VLMBackend):
                 bnb_4bit_compute_dtype=torch.float16,
                 bnb_4bit_quant_type="nf4",
             )
+        elif quant == "fp16":
+            load_kwargs["torch_dtype"] = torch.float16
         else:
             load_kwargs["torch_dtype"] = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
