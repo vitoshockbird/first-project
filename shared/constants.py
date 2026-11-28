@@ -7,9 +7,11 @@ DEFAULT_DRIVE_PARENT_DIR = "ColabProjects"
 DEFAULT_PROJECT_NAME = "PhotoOrganizer"
 DEFAULT_DRIVE_PROJECT_ROOT = f"{DEFAULT_DRIVE_PARENT_DIR}/{DEFAULT_PROJECT_NAME}"
 
-# Drive subdirectories (v1 focuses on scan/analysis/review; no final physical archive)
+# Drive subdirectories
 DIR_INCOMING = "incoming"
 DIR_WORKING = "working"
+DIR_FINAL_LIBRARY = "final_library"
+DIR_ARCHIVE_LOGS = "final_library/_archive_logs"
 DIR_MODELS = "models"
 DIR_THUMBS = "thumbs"
 DIR_THUMBS_GRID = "thumbs/grid"
@@ -24,6 +26,8 @@ FILE_CATALOG_DB = "catalog.db"
 FILE_REVIEW_OVERRIDES = "review_overrides.json"
 FILE_PREVIEW_SUMMARY = "preview_summary.json"
 FILE_DONE_FLAG = "DONE.flag"
+FILE_ARCHIVE_LOG_CSV = "archive_log.csv"
+FILE_ARCHIVED_FLAG = "ARCHIVED.flag"
 
 # Ordered 6-stage Colab pipeline (v1: analysis + preview plan only, no file moving)
 STAGE_SCAN_METADATA = "S1_scan_metadata"
@@ -64,6 +68,16 @@ PARTITION_LABELS_ZH = {
 }
 
 ALL_PARTITIONS = tuple(PARTITION_LABELS_ZH.keys())
+
+# Partitions included in the final archived album library (others stay safely in incoming/ or excluded)
+ARCHIVE_KEEP_PARTITIONS = frozenset(
+    {
+        PARTITION_LIFE_QUARTER,
+        PARTITION_EVENT_PLACE,
+        PARTITION_VEHICLE_HISTORY,
+        PARTITION_FAMILY_ISSUES,
+    }
+)
 
 # Supported media extensions (photos + MP4)
 SUPPORTED_PHOTO_EXTENSIONS = frozenset(

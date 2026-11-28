@@ -215,7 +215,14 @@ def run_batch(
                     eta.tick()
                     flush_progress(STAGE_SCAN_METADATA, done, total, curr, eta)
 
-                items = run_scan_metadata_stage(items, photos_root, working_dir, chunk_size=chunk_size, on_progress=on_s1)
+                items = run_scan_metadata_stage(
+                    items,
+                    photos_root,
+                    working_dir,
+                    chunk_size=chunk_size,
+                    tz_offset_hours=rules.local_timezone_offset_hours,
+                    on_progress=on_s1,
+                )
                 db.upsert_items(items)
                 db.mark_stage_completed(STAGE_SCAN_METADATA)
                 flush_progress(STAGE_SCAN_METADATA, len(items), len(items), "done", eta, force_db_sync=True)

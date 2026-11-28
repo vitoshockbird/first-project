@@ -10,11 +10,15 @@ import subprocess
 import tempfile
 from typing import Callable
 
+from local.archiver import build_archive_plan, write_archive_log_csv
 from local.config import LocalConfig
 from local.transfer_tracker import TransferTracker
+from shared.catalog_db import CatalogDB
 from shared.constants import (
     BYTES_PER_GB,
     DIR_THUMBS,
+    FILE_ARCHIVED_FLAG,
+    FILE_ARCHIVE_LOG_CSV,
     FILE_CATALOG_DB,
     FILE_DONE_FLAG,
     FILE_MANIFEST,
@@ -28,6 +32,7 @@ from shared.constants import (
 from shared.schemas import BatchManifest, BatchStatus, utc_now_iso, write_json_atomic
 
 LogCallback = Callable[[str], None]
+ArchiveProgressCallback = Callable[[int, int, str], None]
 
 
 def format_eta(seconds: float | None) -> str:
@@ -56,7 +61,8 @@ class CloudBatchOverview:
     eta_text: str
     has_ready_flag: bool
     has_done_flag: bool
-    updated_at: str
+    has_archived_flag: bool = False
+    updated_at: str = "-"
     notes: str = ""
 
 
@@ -263,6 +269,7 @@ class RcloneSyncClient:
         for batch_id in all_ids:
             has_ready = f"{batch_id}/{FILE_READY_FLAG}" in incoming_files
             has_done = f"{batch_id}/{FILE_DONE_FLAG}" in working_files
+            has_archived = f"{batch_id}/{FILE_ARCHIVED_FLAG}" in working_files
             has_status = f"{batch_id}/{FILE_STATUS}" in working_files
             status_raw = (
                 self._read_remote_json(f"{self.config.remote_working(batch_id)}/{FILE_STATUS}")
@@ -274,7 +281,7 @@ class RcloneSyncClient:
                 results.append(
                     CloudBatchOverview(
                         batch_id=batch_id,
-                        state=st.state,
+                        state="archived" if has_archived else st.state,
                         current_stage=st.current_stage,
                         processed_count=st.processed_count,
                         total_count=st.total_count,
@@ -282,12 +289,17 @@ class RcloneSyncClient:
                         eta_text=format_eta(st.eta_seconds),
                         has_ready_flag=has_ready,
                         has_done_flag=has_done,
+                        has_archived_flag=has_archived,
                         updated_at=st.updated_at,
                         notes=st.error or st.notes,
                     )
                 )
             else:
-                inferred = "completed" if has_done else ("ready_for_colab" if has_ready else "uploading")
+                inferred = (
+                    "archived"
+                    if has_archived
+                    else ("completed" if has_done else ("ready_for_colab" if has_ready else "uploading"))
+                )
                 results.append(
                     CloudBatchOverview(
                         batch_id=batch_id,
@@ -299,6 +311,7 @@ class RcloneSyncClient:
                         eta_text="-",
                         has_ready_flag=has_ready,
                         has_done_flag=has_done,
+                        has_archived_flag=has_archived,
                         updated_at="-",
                     )
                 )
@@ -346,9 +359,216 @@ class RcloneSyncClient:
 
     def upload_review_overrides(self, batch_id: str, overrides_path: Path) -> None:
         """Upload tiny review_overrides.json back to Drive working/<batch_id>/."""
+        exe = self._resolve_rclone_exe() or self.config.rclone_executable
         remote_target = f"{self.config.remote_working(batch_id)}/{FILE_REVIEW_OVERRIDES}"
         self._log(f"上傳審核覆寫檔 {overrides_path.name} → {remote_target} ...")
-        rc = self._run_streamed([self.config.rclone_executable, "copyto", str(overrides_path), remote_target])
+        rc = self._run_streamed([exe, "copyto", str(overrides_path), remote_target])
         if rc != 0:
             raise RuntimeError(f"上傳 {FILE_REVIEW_OVERRIDES} 失敗（exit code {rc}）。")
         self._log("審核修改已同步回雲端（原始分析結果保留不受覆蓋）。")
+
+    def archive_batch_on_cloud(
+        self,
+        batch_id: str,
+        review_dir: Path,
+        progress_cb: ArchiveProgressCallback | None = None,
+    ) -> dict[str, int]:
+        """Server-side safe copy approved items from incoming/<batch_id>/photos/ to final_library/.
+
+        Zero Colab GPU cost, zero home upload/download bandwidth, and never deletes incoming/ originals.
+        """
+        exe = self._resolve_rclone_exe() or self.config.rclone_executable
+        db_path = review_dir / FILE_CATALOG_DB
+        overrides_path = review_dir / FILE_REVIEW_OVERRIDES
+
+        with CatalogDB(db_path) as db:
+            db.export_overrides_json(overrides_path)
+            effective_records = db.get_effective_records()
+
+        # First make sure latest overrides are synced to cloud
+        self.upload_review_overrides(batch_id, overrides_path)
+
+        plan = build_archive_plan(effective_records)
+        to_copy = [p for p in plan if p.should_archive]
+        total_copy = len(to_copy)
+        copied_count = 0
+        excluded_count = len(plan) - total_copy
+        failed_count = 0
+
+        self._log(
+            f"開始執行雲端安全歸檔（{batch_id}）：預計在 Google Drive 原地複製 {total_copy} 筆保留檔至 final_library/（不刪原檔、免開 GPU）..."
+        )
+
+        log_rows: list[dict] = []
+        done_copy = 0
+        for item in plan:
+            if not item.should_archive:
+                log_rows.append(
+                    {
+                        "batch_id": batch_id,
+                        "action": "kept_in_incoming_only",
+                        "source_relative_path": item.relative_path,
+                        "final_library_path": "",
+                        "partition": item.effective_partition,
+                        "media_type": item.media_type,
+                        "taken_at": item.taken_at,
+                        "cull_score": item.cull_score,
+                        "vehicle": item.effective_vehicle,
+                        "place": item.place_name,
+                        "family_issue_reason": item.family_issue_reason,
+                        "override_note": item.override_note,
+                        "error": "",
+                    }
+                )
+                continue
+
+            done_copy += 1
+            src_remote = f"{self.config.remote_incoming(batch_id)}/photos/{item.relative_path}"
+            dst_remote = f"{self.config.remote_final_library()}/{item.final_relative_path}"
+            if progress_cb:
+                progress_cb(done_copy, total_copy, item.effective_filename)
+
+            proc = self._run_capture(
+                [
+                    exe,
+                    "copyto",
+                    "--drive-server-side-across-configs",
+                    "--retries",
+                    "5",
+                    "--low-level-retries",
+                    "10",
+                    src_remote,
+                    dst_remote,
+                ],
+                timeout=120,
+            )
+            if proc.returncode == 0:
+                copied_count += 1
+                action = "copied_to_final_library"
+                err = ""
+            else:
+                failed_count += 1
+                action = "failed"
+                err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
+                err = err_lines[-1] if err_lines else f"exit code {proc.returncode}"
+                self._log(f"[歸檔失敗] {item.relative_path} → {err}")
+
+            log_rows.append(
+                {
+                    "batch_id": batch_id,
+                    "action": action,
+                    "source_relative_path": item.relative_path,
+                    "final_library_path": item.final_relative_path,
+                    "partition": item.effective_partition,
+                    "media_type": item.media_type,
+                    "taken_at": item.taken_at,
+                    "cull_score": item.cull_score,
+                    "vehicle": item.effective_vehicle,
+                    "place": item.place_name,
+                    "family_issue_reason": item.family_issue_reason,
+                    "override_note": item.override_note,
+                    "error": err,
+                }
+            )
+
+        # Write archive_log.csv locally & upload to Drive working/ + final_library/_archive_logs/
+        local_csv = review_dir / FILE_ARCHIVE_LOG_CSV
+        write_archive_log_csv(local_csv, log_rows)
+        self._run_streamed(
+            [exe, "copyto", str(local_csv), f"{self.config.remote_working(batch_id)}/{FILE_ARCHIVE_LOG_CSV}"]
+        )
+        self._run_streamed(
+            [exe, "copyto", str(local_csv), f"{self.config.remote_archive_logs()}/{batch_id}_{FILE_ARCHIVE_LOG_CSV}"]
+        )
+
+        if failed_count == 0:
+            flag_path = review_dir / FILE_ARCHIVED_FLAG
+            write_json_atomic(
+                flag_path,
+                {
+                    "batch_id": batch_id,
+                    "archived_at": utc_now_iso(),
+                    "copied_count": copied_count,
+                    "excluded_count": excluded_count,
+                },
+            )
+            self._run_streamed(
+                [exe, "copyto", str(flag_path), f"{self.config.remote_working(batch_id)}/{FILE_ARCHIVED_FLAG}"]
+            )
+
+        self._log(
+            f"雲端安全歸檔完成（{batch_id}）：成功歸檔 {copied_count} 筆、保留於原處未歸檔 {excluded_count} 筆、失敗 {failed_count} 筆。"
+        )
+        return {"copied": copied_count, "excluded": excluded_count, "failed": failed_count}
+
+    def get_final_library_stats(self) -> tuple[int, int, list[str]]:
+        """Return (file_count, total_bytes, top_folders) of cloud final_library/."""
+        exe = self._resolve_rclone_exe() or self.config.rclone_executable
+        remote_lib = self.config.remote_final_library()
+        proc_size = self._run_capture([exe, "size", "--json", remote_lib], timeout=60)
+        count, total_bytes = 0, 0
+        if proc_size.returncode == 0 and proc_size.stdout.strip():
+            try:
+                data = json.loads(proc_size.stdout)
+                count = int(data.get("count", 0))
+                total_bytes = int(data.get("bytes", 0))
+            except (ValueError, json.JSONDecodeError):
+                pass
+        proc_dirs = self._run_capture([exe, "lsf", "--dirs-only", remote_lib], timeout=60)
+        folders = (
+            sorted(ln.strip().rstrip("/") for ln in proc_dirs.stdout.splitlines() if ln.strip())
+            if proc_dirs.returncode == 0
+            else []
+        )
+        return count, total_bytes, folders
+
+    def download_archive_logs_only(self, local_dest_dir: Path) -> Path:
+        """Download only final_library/_archive_logs/ CSV reports for Excel review."""
+        dest = local_dest_dir / "_archive_logs"
+        dest.mkdir(parents=True, exist_ok=True)
+        cmd = self._base_copy_args()
+        cmd.extend([self.config.remote_archive_logs(), str(dest)])
+        self._log(f"下載歸檔總表 CSV 至 {dest} ...")
+        rc = self._run_streamed(cmd)
+        if rc != 0:
+            raise RuntimeError(f"下載歸檔總表失敗（exit code {rc}）。")
+        self._log(f"歸檔總表已下載：{dest}")
+        return dest
+
+    def download_final_library(self, local_dest_dir: Path, enforce_daily_cap: bool = True) -> Path:
+        """Resumable batch download of cloud final_library/ to local hard drive under ~750 GB/day guardrail."""
+        snap = self.tracker.get_today_snapshot()
+        if enforce_daily_cap and snap.is_download_capped:
+            raise RuntimeError(
+                f"今日已下載 {snap.downloaded_gb:.1f} GB，已達設定軟上限 {snap.soft_cap_gb:.0f} GB "
+                f"（Drive 單日上限約 750 GB），請明日再續傳。"
+            )
+
+        local_dest_dir.mkdir(parents=True, exist_ok=True)
+        before_bytes = sum(p.stat().st_size for p in local_dest_dir.rglob("*") if p.is_file())
+
+        cmd = self._base_copy_args()
+        if enforce_daily_cap:
+            remaining_gb = max(1.0, snap.remaining_download_gb)
+            cmd.extend([f"--max-transfer={int(remaining_gb)}G", "--cutoff-mode=soft"])
+            self._log(
+                f"套用單日 750 GB 流量保護：本次最多下載 {int(remaining_gb)} GB（今日已用 {snap.downloaded_gb:.1f} GB）。"
+            )
+        cmd.extend([self.config.remote_final_library(), str(local_dest_dir)])
+
+        self._log(f"開始分批下載最終相簿庫 {self.config.remote_final_library()} → {local_dest_dir}（支援斷點續傳）...")
+        rc = self._run_streamed(cmd)
+
+        after_bytes = sum(p.stat().st_size for p in local_dest_dir.rglob("*") if p.is_file())
+        delta = max(0, after_bytes - before_bytes)
+        if delta > 0:
+            self.tracker.record_transfer("download", delta)
+            self._log(f"本次新增下載 {delta / BYTES_PER_GB:.2f} GB，已寫入今日流量帳本。")
+
+        if rc == 10:
+            self._log("已達今日設定的下載軟上限並安全暫停，明日再按一次下載即可無縫斷點續傳！")
+            return local_dest_dir
+        if rc != 0:
+            raise RuntimeError(f"下載中斷（exit code {rc}），再次點擊即可斷點續傳。")
+        self._log(f"最終相簿庫下載完成：{local_dest_dir}")
+        return local_dest_dir

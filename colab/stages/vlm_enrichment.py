@@ -24,6 +24,8 @@ from shared.schemas import MediaItem, RuntimeInfo
 ProgressCallback = Callable[[int, int, str], None]
 
 _EXCLUDE_VEHICLE_LABELS = {"非自家車", "車展", "無", "none", "unknown", "other"}
+# In-process cache so multi-batch Colab runs reuse the loaded VLM weights without reloading
+_VLM_BACKEND_CACHE: dict[tuple[str, str], VLMBackend] = {}
 
 
 class VLMBackend(ABC):
@@ -185,11 +187,15 @@ def run_vlm_enrichment_stage(
                 if it.vlm_status != "done":
                     it.vlm_status = "pending_gpu"
             return items, False
-        vlm_backend = QwenVLBackend(
-            model_id=runtime_info.selected_vlm_model,
-            quant=runtime_info.selected_vlm_quant,
-            models_dir=models_dir,
-        )
+        cache_key = (runtime_info.selected_vlm_model, runtime_info.selected_vlm_quant)
+        vlm_backend = _VLM_BACKEND_CACHE.get(cache_key)
+        if vlm_backend is None:
+            vlm_backend = QwenVLBackend(
+                model_id=runtime_info.selected_vlm_model,
+                quant=runtime_info.selected_vlm_quant,
+                models_dir=models_dir,
+            )
+            _VLM_BACKEND_CACHE[cache_key] = vlm_backend
 
     # 1. Single-pass scene_tag + indoor_like refinement + visual family_issues verification
     for idx, item in enumerate(targets, start=1):

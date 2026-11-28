@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -146,8 +146,26 @@ def extract_photo_exif(file_path: Path) -> tuple[str, str, float | None, float |
         return "", "", None, None, 0, 0
 
 
-def extract_mp4_metadata(file_path: Path) -> tuple[str, float | None, float | None, int, int, float]:
-    """Use ffprobe (when available) to extract (creation_time, lat, lon, width, height, duration)."""
+def convert_utc_iso_to_local_naive(raw_ct: str, tz_offset_hours: float = 8.0) -> str:
+    """Convert an ISO-8601 timestamp (typically UTC 'Z' from MP4 ffprobe) to local naive time."""
+    cleaned = str(raw_ct).strip()
+    if not cleaned:
+        return ""
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            target_tz = timezone(timedelta(hours=tz_offset_hours))
+            dt = dt.astimezone(target_tz).replace(tzinfo=None)
+        return dt.isoformat(timespec="seconds")
+    except ValueError:
+        return parse_datetime_from_text(cleaned)
+
+
+def extract_mp4_metadata(
+    file_path: Path,
+    tz_offset_hours: float = 8.0,
+) -> tuple[str, float | None, float | None, int, int, float]:
+    """Use ffprobe (when available) to extract (creation_time_local, lat, lon, width, height, duration)."""
     if not shutil.which("ffprobe"):
         return "", None, None, 0, 0, 0.0
     try:
@@ -184,11 +202,7 @@ def extract_mp4_metadata(file_path: Path) -> tuple[str, float | None, float | No
         taken_at = ""
         raw_ct = tags.get("creation_time") or tags.get("com.apple.quicktime.creationdate") or ""
         if raw_ct:
-            try:
-                dt = datetime.fromisoformat(str(raw_ct).replace("Z", "+00:00"))
-                taken_at = dt.replace(tzinfo=None).isoformat(timespec="seconds")
-            except ValueError:
-                taken_at = parse_datetime_from_text(str(raw_ct))
+            taken_at = convert_utc_iso_to_local_naive(str(raw_ct), tz_offset_hours=tz_offset_hours)
 
         lat, lon = None, None
         for key in ("com.apple.quicktime.location.ISO6709", "location", "location-eng"):
@@ -348,6 +362,7 @@ def run_scan_metadata_stage(
     photos_root: Path,
     working_dir: Path,
     chunk_size: int = 16,
+    tz_offset_hours: float = 8.0,
     on_progress: ProgressCallback | None = None,
 ) -> list[MediaItem]:
     """Filter out Android trash, extract EXIF/MP4 metadata, GPS, and generate grid thumbs."""
@@ -399,7 +414,7 @@ def run_scan_metadata_stage(
             else:
                 item.grid_thumb_rel = grid_rel
         else:
-            mp4_dt, lat, lon, w, h, dur = extract_mp4_metadata(file_path)
+            mp4_dt, lat, lon, w, h, dur = extract_mp4_metadata(file_path, tz_offset_hours=tz_offset_hours)
             item.lat = lat
             item.lon = lon
             item.width = w

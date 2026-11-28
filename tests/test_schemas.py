@@ -6,6 +6,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from colab.stages.scan_metadata import convert_utc_iso_to_local_naive
+from local.archiver import build_archive_plan, write_archive_log_csv
 from local.batch_builder import scan_source_folder
 from local.config import LocalConfig
 from local.transfer_tracker import TransferTracker
@@ -124,6 +126,70 @@ class TestCoreWorkbenchRules(unittest.TestCase):
             self.assertFalse(snap.is_download_capped)
             snap2 = tracker.record_transfer("download", int(50 * BYTES_PER_GB))
             self.assertTrue(snap2.is_download_capped)
+
+    def test_mp4_utc_to_taiwan_timezone_and_archive_plan(self) -> None:
+        # MP4 creation_time in UTC ('Z') must shift +8h to Taiwan local time
+        local_ts = convert_utc_iso_to_local_naive("2024-04-28T06:05:18.000000Z", tz_offset_hours=8.0)
+        self.assertEqual(local_ts, "2024-04-28T14:05:18")
+
+        # Archive plan keeps approved partitions, deduplicates collisions, excludes culls/trash
+        records = [
+            {
+                "relative_path": "a/1.jpg",
+                "orig_name": "1.jpg",
+                "media_type": "photo",
+                "effective_partition": "life_quarter",
+                "effective_folder": "2024_Q2_生活紀錄",
+                "effective_filename": "20240428_公園_1.jpg",
+                "taken_at": "2024-04-28T14:00:00",
+                "cull_score": 95.0,
+            },
+            {
+                "relative_path": "b/1.jpg",
+                "orig_name": "1.jpg",
+                "media_type": "photo",
+                "effective_partition": "life_quarter",
+                "effective_folder": "2024_Q2_生活紀錄",
+                "effective_filename": "20240428_公園_1.jpg",  # intentional collision
+                "taken_at": "2024-04-28T14:00:01",
+                "cull_score": 90.0,
+            },
+            {
+                "relative_path": "a/burst.jpg",
+                "orig_name": "burst.jpg",
+                "media_type": "photo",
+                "effective_partition": "cull_burst",
+                "effective_folder": "淘汰預覽/連拍淘汰/BURST_0001",
+                "effective_filename": "burst.jpg",
+                "taken_at": "2024-04-28T14:00:02",
+                "cull_score": 40.0,
+            },
+        ]
+        plan = build_archive_plan(records)
+        kept = [p for p in plan if p.should_archive]
+        excluded = [p for p in plan if not p.should_archive]
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(len(excluded), 1)
+        self.assertEqual(kept[0].final_relative_path, "2024_Q2_生活紀錄/20240428_公園_1.jpg")
+        self.assertEqual(kept[1].final_relative_path, "2024_Q2_生活紀錄/20240428_公園_1_2.jpg")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "archive_log.csv"
+            write_archive_log_csv(
+                csv_path,
+                [
+                    {
+                        "batch_id": "b1",
+                        "action": "copied_to_final_library",
+                        "source_relative_path": kept[0].relative_path,
+                        "final_library_path": kept[0].final_relative_path,
+                        "partition": kept[0].effective_partition,
+                    }
+                ],
+            )
+            content = csv_path.read_text(encoding="utf-8-sig")
+            self.assertIn("季度生活紀錄", content)
+            self.assertIn("2024_Q2_生活紀錄/20240428_公園_1.jpg", content)
 
 
 if __name__ == "__main__":

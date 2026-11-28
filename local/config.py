@@ -10,6 +10,8 @@ from shared.constants import (
     DEFAULT_DAILY_SOFT_CAP_GB,
     DEFAULT_DAILY_WARN_GB,
     DEFAULT_DRIVE_PROJECT_ROOT,
+    DIR_ARCHIVE_LOGS,
+    DIR_FINAL_LIBRARY,
     DIR_INCOMING,
     DIR_MODELS,
     DIR_WORKING,
@@ -37,6 +39,7 @@ class LocalConfig:
     rclone_remote: str = "gdrive"
     drive_project_root: str = DEFAULT_DRIVE_PROJECT_ROOT
     local_review_cache_root: str = str(DEFAULT_STATE_DIR / "review_cache")
+    local_final_download_root: str = str(PROJECT_ROOT / "final_library")
     rules_config_path: str = str(DEFAULT_RULES_PATH)
     colab_notebook_url: str = DEFAULT_COLAB_NOTEBOOK_URL
     auto_poll_enabled: bool = True
@@ -64,6 +67,12 @@ class LocalConfig:
     def remote_models(self) -> str:
         return f"{self.remote_root()}/{DIR_MODELS}"
 
+    def remote_final_library(self) -> str:
+        return f"{self.remote_root()}/{DIR_FINAL_LIBRARY}"
+
+    def remote_archive_logs(self) -> str:
+        return f"{self.remote_root()}/{DIR_ARCHIVE_LOGS}"
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -76,6 +85,9 @@ class LocalConfig:
             drive_project_root=str(data.get("drive_project_root", defaults.drive_project_root)),
             local_review_cache_root=str(
                 data.get("local_review_cache_root", defaults.local_review_cache_root)
+            ),
+            local_final_download_root=str(
+                data.get("local_final_download_root", defaults.local_final_download_root)
             ),
             rules_config_path=str(data.get("rules_config_path", defaults.rules_config_path)),
             colab_notebook_url=str(data.get("colab_notebook_url", defaults.colab_notebook_url)),

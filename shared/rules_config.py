@@ -47,6 +47,9 @@ class VehicleProfile:
 class OrganizerRules:
     """All domain rules and tunable thresholds shared between Local UI and Colab."""
 
+    # Section 1: Timezone normalization for UTC MP4 creation_time (default Taiwan UTC+8)
+    local_timezone_offset_hours: float = 8.0
+
     # Section 2: Burst & quality culling
     burst_seconds: float = 4.0
     hash_diff_threshold: int = 8
@@ -142,6 +145,9 @@ class OrganizerRules:
     def from_dict(cls, data: dict[str, Any]) -> OrganizerRules:
         defaults = cls()
         return cls(
+            local_timezone_offset_hours=float(
+                data.get("local_timezone_offset_hours", defaults.local_timezone_offset_hours)
+            ),
             burst_seconds=float(data.get("burst_seconds", defaults.burst_seconds)),
             hash_diff_threshold=int(data.get("hash_diff_threshold", defaults.hash_diff_threshold)),
             burst_anchor_max_diff=int(data.get("burst_anchor_max_diff", defaults.burst_anchor_max_diff)),
