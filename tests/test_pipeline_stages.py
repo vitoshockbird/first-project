@@ -276,7 +276,7 @@ class TestSixStageWorkbenchPipeline(unittest.TestCase):
             self.assertEqual(items["DCIM/mall_visit.jpg"].suggested_folder, "2024/2024-04-28_新店裕隆城_親子出遊")
             self.assertEqual(
                 items["DCIM/mall_visit.jpg"].suggested_filename,
-                "20240428_135946_新店裕隆城_木育森林大熊合照_01.jpg",
+                "20240428_135946_新店裕隆城_木育森林_大熊合照_01.jpg",
             )
             self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].time_source, "filename")
             self.assertTrue(items["DCIM/IMG_20260820_201500.jpg"].is_other_home)

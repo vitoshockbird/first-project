@@ -1,11 +1,14 @@
-"""S5: Dynamic Multimodal VLM enrichment (v2.2: strict anti-false-positive family_issues,
-unified family vocabulary, null/junk filtering, 3-image group landmark consensus, & Tier-3 vehicle voting).
+"""S5: Dynamic Multimodal VLM enrichment (v2.3: anti-restaurant hallucination guard,
+chronological temporal context injection, bidirectional consistency smoothing,
+strict anti-false-positive family_issues, unified family vocabulary, 3-image landmark consensus).
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from datetime import datetime
+import inspect
 import json
 from pathlib import Path
 import re
@@ -23,6 +26,13 @@ _NULL_TOKENS = {"無", "無。", "沒有", "未知", "不明", "不詳", "none",
 _VALID_VISUAL_FAMILY_REASONS = ("小孩大哭", "明顯受傷", "物品摔碎", "激烈衝突")
 _SLEEP_FALSE_POSITIVE_HINTS = ("睡覺", "睡著", "午睡", "小睡", "休息", "推車", "閉眼", "看起來", "不舒服", "發呆")
 _GENERIC_PLACE_HINTS = {"購物中心", "商場", "賣場", "室內", "戶外", "室外", "街道", "馬路", "房間", "家裡", "家中"}
+_DINING_TOKENS = ("餐廳", "用餐", "聚餐", "食堂", "美食街", "飯廳")
+_FOOD_EVIDENCE_WORDS = (
+    "食物", "餐點", "餐具", "飲料", "菜單", "便當", "火鍋", "拉麵", "蛋糕", "麵包",
+    "點心", "咖啡", "奶茶", "冰淇淋", "盤子", "碗", "筷子", "湯匙", "叉子", "漢堡",
+    "披薩", "壽司", "燒肉", "牛排", "早午餐", "主餐", "湯品", "吃飯", "吃東西",
+    "吃麵", "吃點心", "吃蛋糕", "吃冰", "喝飲料", "喝水", "喝湯",
+)
 
 # In-process cache so multi-batch Colab runs reuse the loaded VLM weights without reloading
 _VLM_BACKEND_CACHE: dict[tuple[str, str], VLMBackend] = {}
@@ -111,11 +121,169 @@ def validate_visual_family_issue(
     return False, ""
 
 
+def _has_dining_token(text: str) -> bool:
+    return any(tok in (text or "") for tok in _DINING_TOKENS)
+
+
+def sanitize_dining_hallucination(
+    place_hint: str,
+    subject_tag: str,
+    event_theme: str,
+    keywords: list[str],
+    has_food_or_dining: bool | None = None,
+    child_term: str = "小孩",
+) -> tuple[str, str, str]:
+    """Strip false-positive '餐廳/用餐' guesses caused by warm wood cabinets/tables when no actual food exists."""
+    joined_evidence = " ".join([subject_tag or "", *(keywords or [])])
+    has_food_evidence = any(w in joined_evidence for w in _FOOD_EVIDENCE_WORDS)
+    confirmed_dining = (has_food_or_dining is True and has_food_evidence) or (
+        has_food_or_dining is None and has_food_evidence
+    )
+    if confirmed_dining:
+        return place_hint, subject_tag, event_theme
+
+    clean_hint = "" if _has_dining_token(place_hint) else place_hint
+    clean_theme = "" if _has_dining_token(event_theme) else event_theme
+    vague_dining_subjects = {
+        "餐廳",
+        "用餐",
+        "餐廳用餐",
+        f"{child_term}在餐廳",
+        f"{child_term}用餐",
+        "小孩在餐廳",
+        "小孩用餐",
+        "在餐廳",
+    }
+    clean_subj = "" if (subject_tag in vague_dining_subjects or _has_dining_token(subject_tag)) else subject_tag
+    return clean_hint, clean_subj, clean_theme
+
+
+def _parse_iso_dt(ts: str) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts)
+    except ValueError:
+        return None
+
+
+def _dhash_distance(h1: str, h2: str) -> int | None:
+    if not h1 or not h2 or len(h1) != len(h2):
+        return None
+    try:
+        return (int(h1, 16) ^ int(h2, 16)).bit_count()
+    except ValueError:
+        return None
+
+
+def apply_temporal_consistency(items: list[MediaItem], child_term: str = "小孩") -> None:
+    """Bidirectional temporal smoothing within each event group to keep adjacent shots/MP4s consistent."""
+    generic_subjects = {
+        "",
+        "紀錄",
+        f"{child_term}在拍照",
+        f"{child_term}拍照",
+        f"{child_term}在餐廳",
+        f"{child_term}用餐",
+        f"{child_term}活動",
+        "小孩在拍照",
+        "小孩活動",
+    }
+
+    groups: dict[str, list[MediaItem]] = defaultdict(list)
+    for it in items:
+        if it.is_kept_media and it.event_group_id:
+            groups[it.event_group_id].append(it)
+
+    for _gid, members in groups.items():
+        if len(members) < 2:
+            continue
+        ordered = sorted(members, key=lambda x: (x.taken_at or "9999", x.relative_path))
+        dts = [_parse_iso_dt(m.taken_at) for m in ordered]
+
+        # Pass 1: Suppress isolated dining place_hint outliers surrounded by non-dining shots within +-180s
+        for idx, it in enumerate(ordered):
+            if not _has_dining_token(it.place_hint) or dts[idx] is None:
+                continue
+            near_dining = 0
+            near_non_dining = 0
+            best_neighbor_hint = ""
+            best_hint_delta = 999999.0
+            for j, other in enumerate(ordered):
+                if j == idx or dts[j] is None:
+                    continue
+                delta = abs((dts[idx] - dts[j]).total_seconds())  # type: ignore[operator]
+                if delta > 180.0:
+                    continue
+                if _has_dining_token(other.place_hint) or _has_dining_token(other.event_theme):
+                    near_dining += 1
+                else:
+                    near_non_dining += 1
+                    if other.place_hint and delta < best_hint_delta and (
+                        other.subject_tag == it.subject_tag or delta <= 45.0
+                    ):
+                        best_neighbor_hint = other.place_hint
+                        best_hint_delta = delta
+            if near_dining == 0 and near_non_dining >= 1:
+                it.place_hint = best_neighbor_hint
+                if _has_dining_token(it.event_theme):
+                    it.event_theme = ""
+
+        # Pass 2: Rescue empty/generic subject_tag from nearby same-activity shots (e.g. adjacent MP4s or bursts)
+        for idx, it in enumerate(ordered):
+            if it.subject_tag not in generic_subjects or dts[idx] is None:
+                continue
+            best_subj = ""
+            best_hint = ""
+            best_score = 999999.0
+            for j, other in enumerate(ordered):
+                if j == idx or dts[j] is None:
+                    continue
+                if other.subject_tag in generic_subjects or _has_dining_token(other.subject_tag):
+                    continue
+                delta = abs((dts[idx] - dts[j]).total_seconds())  # type: ignore[operator]
+                if delta > 240.0:
+                    continue
+                both_videos = it.media_type == "video" and other.media_type == "video"
+                d_dist = _dhash_distance(it.dhash, other.dhash)
+                same_visual = d_dist is not None and d_dist <= 22
+                tight_gap = delta <= 60.0 and it.indoor_like == other.indoor_like
+                if not (both_videos or same_visual or tight_gap):
+                    continue
+                # Prefer same media_type (especially MP4 <-> MP4) and closer timestamp
+                score = delta - (40.0 if both_videos else 0.0)
+                if score < best_score:
+                    best_score = score
+                    best_subj = other.subject_tag
+                    best_hint = other.place_hint
+            if best_subj:
+                it.subject_tag = best_subj
+                if not it.place_hint and best_hint and "公園" not in best_hint:
+                    it.place_hint = best_hint
+
+        # Pass 3: Unify missing place_hint for tight identical-subject bursts (<= 45s) & sync scene_tag
+        for idx, it in enumerate(ordered):
+            if not it.place_hint and it.subject_tag and dts[idx] is not None:
+                for j, other in enumerate(ordered):
+                    if j == idx or dts[j] is None or not other.place_hint or "公園" in other.place_hint:
+                        continue
+                    delta = abs((dts[idx] - dts[j]).total_seconds())  # type: ignore[operator]
+                    if delta <= 45.0 and other.subject_tag == it.subject_tag:
+                        it.place_hint = other.place_hint
+                        break
+            it.scene_tag = it.subject_tag or it.place_hint
+
+
 class VLMBackend(ABC):
     """Abstract interface for Colab multimodal VLM backends."""
 
     @abstractmethod
-    def analyze_media(self, image_path: Path, is_video_sheet: bool) -> dict[str, Any]:
+    def analyze_media(
+        self,
+        image_path: Path,
+        is_video_sheet: bool,
+        prev_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Return structured semantic dict for one media item."""
 
     @abstractmethod
@@ -199,28 +367,56 @@ class QwenVLBackend(VLMBackend):
         except json.JSONDecodeError:
             return {}
 
-    def analyze_media(self, image_path: Path, is_video_sheet: bool) -> dict[str, Any]:
+    def analyze_media(
+        self,
+        image_path: Path,
+        is_video_sheet: bool,
+        prev_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         kind = "這是一段家庭影片抽樣拼成的 2x2 畫面" if is_video_sheet else "這是一張家庭相簿照片"
         c = self.child_term
+        context_note = ""
+        if prev_context:
+            prev_parts = [p for p in (prev_context.get("place_hint"), prev_context.get("subject_tag")) if p]
+            if prev_parts:
+                delta_s = int(prev_context.get("delta_sec", 0))
+                context_note = (
+                    f"\n（時間脈絡參考：{delta_s} 秒前於同一地點剛拍過「{' / '.join(prev_parts)}」。"
+                    "若本畫面仍在同一區、同一台展示櫃或延續同一個活動，請保持場域與物件用詞一致；"
+                    "若畫面已明確換到新場景則以本畫面為主。）"
+                )
         prompt = (
-            f"{kind}。請用繁體中文嚴格只輸出 JSON（沒有資訊就填 \"\" 空字串，禁止填「無」）：\n"
-            '{"place_hint": "僅填明確中文場所名如木育森林、公園、餐廳，不確定或路過英文招牌請填\\"\\"", '
-            f'"subject_tag": "2到7字具體畫面記憶點，小朋友一律稱『{c}』，例如{c}溜滑梯、{c}玩玩具、{c}睡覺、{c}爬繩索、小熊合照", '
-            '"event_theme": "2到4字大主題如親子出遊、餐廳聚餐、騎車出遊、公園玩耍，不確定填\\"\\"", '
-            '"keywords": ["3到5個繁體中文搜尋關鍵詞"], '
+            f"{kind}。{context_note}\n"
+            "請用繁體中文嚴格只輸出 JSON（沒有資訊就填 \"\" 空字串，禁止填「無」）：\n"
+            '{"has_food_or_dining": true或false（嚴格規則：只有畫面清楚看到真實食物、飲料、餐具、菜單或正在進食才為true；木頭展示櫃、音樂盒試聽櫃、觸控互動櫃、玩具桌、造型座椅若沒看到食物與餐具一律必須為false！）, '
+            '"place_hint": "僅填明確中文場域名如木育森林、兒童遊戲區、公園、書店；禁止把沒食物的木桌/展示櫃猜成餐廳，只有has_food_or_dining為true才可填餐廳；不確定或路過英文招牌請填\\"\\"", '
+            f'"subject_tag": "2到8字具體畫面動作與物件，小朋友一律稱『{c}』，例如{c}騎木馬、{c}操作展示櫃、{c}玩玩具、{c}睡覺、{c}爬繩索、{c}在大型兔子雕像前；禁止寫空泛的『{c}在餐廳』或『{c}在拍照』", '
+            '"event_theme": "2到4字活動主題如親子出遊、室內遊戲、逛街遊玩、公園玩耍、騎車出遊；只有has_food_or_dining為true才可填餐廳聚餐，不確定填\\"\\"", '
+            '"keywords": ["3到5個具體可見的繁體中文物件/動作關鍵詞；若has_food_or_dining為true須寫出看到的食物或餐具"], '
             '"indoor_like": true或false, '
             '"is_family_issue": true或false（嚴格規則：只有清楚看到『小孩大哭(張嘴流淚) / 明顯受傷 / 物品摔碎 / 激烈衝突』才為true；小孩睡覺、推車午睡、閉眼休息、發呆、微皺眉、正常玩耍吃飯一律必須為false！）, '
             '"family_issue_reason": "若is_family_issue為true只能從 小孩大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突 四選一，否則填\\"\\"", '
             '"confidence": 0.0到1.0}'
         )
-        raw = self._generate([image_path], prompt, max_new_tokens=200)
+        raw = self._generate([image_path], prompt, max_new_tokens=220)
         parsed = self._extract_json(raw)
+        has_food_raw = parsed.get("has_food_or_dining")
+        has_food: bool | None = bool(has_food_raw) if isinstance(has_food_raw, bool) else None
         place_hint = clean_vlm_text(parsed.get("place_hint", ""), max_len=16)
         subject_tag = normalize_memory_phrase(parsed.get("subject_tag", parsed.get("scene_tag", "")), c)
         event_theme = clean_vlm_text(parsed.get("event_theme", ""), max_len=12)
         kws_raw = parsed.get("keywords", [])
         keywords = [clean_vlm_text(k, 16) for k in kws_raw if clean_vlm_text(k, 16)][:8] if isinstance(kws_raw, list) else []
+        place_hint, subject_tag, event_theme = sanitize_dining_hallucination(
+            place_hint,
+            subject_tag,
+            event_theme,
+            keywords,
+            has_food_or_dining=has_food,
+            child_term=c,
+        )
         return {
+            "has_food_or_dining": has_food,
             "scene_tag": subject_tag or place_hint,
             "place_hint": place_hint if is_meaningful_place_hint(place_hint) else "",
             "subject_tag": subject_tag,
@@ -303,25 +499,67 @@ def run_vlm_enrichment_stage(
             )
             _VLM_BACKEND_CACHE[cache_key] = vlm_backend
 
-    # 1. Per-item single-pass rich VLM extraction (flushes every `chunk_size=2` items for smooth progress!)
-    for idx, item in enumerate(targets, start=1):
+    # 1. Per-item single-pass rich VLM extraction in chronological order (flushes every `chunk_size=2` items)
+    ordered_targets = sorted(
+        targets,
+        key=lambda x: (x.event_group_id or "", x.taken_at or "9999", x.relative_path),
+    )
+    accepts_prev_ctx = "prev_context" in inspect.signature(vlm_backend.analyze_media).parameters
+    last_by_group: dict[str, MediaItem] = {}
+
+    for idx, item in enumerate(ordered_targets, start=1):
         if item.vlm_status == "done":
+            if item.event_group_id and (item.subject_tag or item.place_hint):
+                last_by_group[item.event_group_id] = item
             continue
         img_path, is_sheet = _pick_image_for_vlm(item, photos_root, working_dir)
         if img_path is None:
             item.vlm_status = "skipped"
             continue
 
-        result = vlm_backend.analyze_media(img_path, is_video_sheet=is_sheet)
+        prev_ctx: dict[str, Any] | None = None
+        if item.event_group_id and item.event_group_id in last_by_group:
+            prev_item = last_by_group[item.event_group_id]
+            cur_dt = _parse_iso_dt(item.taken_at)
+            prev_dt = _parse_iso_dt(prev_item.taken_at)
+            if cur_dt is not None and prev_dt is not None:
+                delta_sec = (cur_dt - prev_dt).total_seconds()
+                if 0 <= delta_sec <= 180.0 and (prev_item.subject_tag or prev_item.place_hint):
+                    prev_ctx = {
+                        "delta_sec": int(delta_sec),
+                        "place_hint": prev_item.place_hint,
+                        "subject_tag": prev_item.subject_tag,
+                        "media_type": prev_item.media_type,
+                    }
+
+        if accepts_prev_ctx:
+            result = vlm_backend.analyze_media(img_path, is_video_sheet=is_sheet, prev_context=prev_ctx)
+        else:
+            result = vlm_backend.analyze_media(img_path, is_video_sheet=is_sheet)
+
         raw_hint = clean_vlm_text(result.get("place_hint", ""), max_len=16)
-        item.place_hint = raw_hint if is_meaningful_place_hint(raw_hint) else ""
-        item.subject_tag = normalize_memory_phrase(
+        raw_subj = normalize_memory_phrase(
             result.get("subject_tag") or result.get("scene_tag") or "", rules.child_term
         )
-        item.event_theme = clean_vlm_text(result.get("event_theme", ""), max_len=12)
-
+        raw_theme = clean_vlm_text(result.get("event_theme", ""), max_len=12)
         kws_list = [clean_vlm_text(k, 16) for k in (result.get("keywords") or []) if clean_vlm_text(k, 16)]
-        if raw_hint and raw_hint not in kws_list and not is_meaningful_place_hint(raw_hint):
+
+        has_food_raw = result.get("has_food_or_dining")
+        has_food: bool | None = bool(has_food_raw) if isinstance(has_food_raw, bool) else None
+        san_hint, san_subj, san_theme = sanitize_dining_hallucination(
+            raw_hint,
+            raw_subj,
+            raw_theme,
+            kws_list,
+            has_food_or_dining=has_food,
+            child_term=rules.child_term,
+        )
+
+        item.place_hint = san_hint if is_meaningful_place_hint(san_hint) else ""
+        item.subject_tag = san_subj
+        item.event_theme = san_theme
+
+        if raw_hint and raw_hint not in kws_list and not is_meaningful_place_hint(raw_hint) and not _has_dining_token(raw_hint):
             # Keep background signs like 'NEW DONUTS' in searchable keywords, NOT in filenames
             kws_list.append(raw_hint)
         if kws_list:
@@ -352,11 +590,16 @@ def run_vlm_enrichment_stage(
 
         item.vlm_confidence = conf
         item.vlm_status = "done"
+        if item.event_group_id and (item.subject_tag or item.place_hint):
+            last_by_group[item.event_group_id] = item
 
         if idx % chunk_size == 0 or idx == total:
             release_memory()
             if on_progress:
                 on_progress(idx, total, item.relative_path)
+
+    # 1.5 Bidirectional temporal consistency pass across adjacent shots/videos in each event group
+    apply_temporal_consistency(items, child_term=rules.child_term)
 
     # 2. Fast 3-image group landmark consensus (1 VLM call per event group whose GPS only gave a district)
     event_groups: dict[str, list[MediaItem]] = defaultdict(list)

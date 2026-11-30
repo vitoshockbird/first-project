@@ -265,6 +265,123 @@ class TestCoreWorkbenchRules(unittest.TestCase):
             self.assertIn("閉嘴", items[0].audio_transcript)
             self.assertFalse(items[1].is_family_issue)
 
+    def test_v23_anti_restaurant_hallucination_and_temporal_consistency(self) -> None:
+        from colab.stages.preview_planner import _select_group_event_theme
+        from colab.stages.vlm_enrichment import apply_temporal_consistency, sanitize_dining_hallucination
+        from shared.schemas import MediaItem
+
+        # 1. Wood cabinet / kiosk without real food must NOT become '餐廳'
+        h, s, t = sanitize_dining_hallucination(
+            place_hint="餐廳",
+            subject_tag="小孩在餐廳",
+            event_theme="用餐",
+            keywords=["小孩在餐廳", "小孩用餐"],
+            has_food_or_dining=False,
+        )
+        self.assertEqual((h, s, t), ("", "", ""))
+
+        # Even if has_food_or_dining is None (older mock), no concrete food word -> strip hallucination
+        h2, s2, t2 = sanitize_dining_hallucination(
+            place_hint="餐廳",
+            subject_tag="小孩坐在馬上",
+            event_theme="餐廳聚餐",
+            keywords=["小孩坐馬"],
+            has_food_or_dining=None,
+        )
+        self.assertEqual((h2, s2, t2), ("", "小孩坐在馬上", ""))
+
+        # Real dining with actual food evidence MUST be preserved
+        h3, s3, t3 = sanitize_dining_hallucination(
+            place_hint="餐廳",
+            subject_tag="小孩吃飯",
+            event_theme="餐廳聚餐",
+            keywords=["火鍋", "餐具", "吃飯"],
+            has_food_or_dining=True,
+        )
+        self.assertEqual((h3, s3, t3), ("餐廳", "小孩吃飯", "餐廳聚餐"))
+
+        # 2. Adjacent MP4s (music-box counter 2m22s apart) + burst horse shots + bunny statue pair
+        v1 = MediaItem(
+            relative_path="v1.mp4",
+            orig_name="v1.mp4",
+            media_type="video",
+            taken_at="2024-04-28T14:05:18",
+            event_group_id="EG_1",
+            subject_tag="小孩操作展示櫃",
+            scene_tag="小孩操作展示櫃",
+            indoor_like=True,
+            is_kept_media=True,
+        )
+        v2 = MediaItem(
+            relative_path="v2.mp4",
+            orig_name="v2.mp4",
+            media_type="video",
+            taken_at="2024-04-28T14:07:40",
+            event_group_id="EG_1",
+            subject_tag="",  # Cleared after dining hallucination guard
+            scene_tag="",
+            indoor_like=True,
+            is_kept_media=True,
+        )
+        p_horse1 = MediaItem(
+            relative_path="h1.jpg",
+            orig_name="h1.jpg",
+            media_type="photo",
+            taken_at="2024-04-28T13:54:56",
+            event_group_id="EG_1",
+            place_hint="室內兒童遊戲區",
+            subject_tag="小孩坐在馬上",
+            event_theme="兒童活動",
+            indoor_like=True,
+            is_kept_media=True,
+        )
+        p_horse2 = MediaItem(
+            relative_path="h2.jpg",
+            orig_name="h2.jpg",
+            media_type="photo",
+            taken_at="2024-04-28T13:55:18",
+            event_group_id="EG_1",
+            place_hint="餐廳",
+            subject_tag="小孩坐在馬上",
+            event_theme="餐廳聚餐",
+            indoor_like=True,
+            is_kept_media=True,
+        )
+        p_bun1 = MediaItem(
+            relative_path="b1.jpg",
+            orig_name="b1.jpg",
+            media_type="photo",
+            taken_at="2024-04-28T16:22:44",
+            event_group_id="EG_1",
+            subject_tag="小孩在拍照",
+            indoor_like=True,
+            is_kept_media=True,
+        )
+        p_bun2 = MediaItem(
+            relative_path="b2.jpg",
+            orig_name="b2.jpg",
+            media_type="photo",
+            taken_at="2024-04-28T16:22:51",
+            event_group_id="EG_1",
+            subject_tag="小孩在大型兔子雕像前",
+            indoor_like=True,
+            is_kept_media=True,
+        )
+
+        apply_temporal_consistency([v1, v2, p_horse1, p_horse2, p_bun1, p_bun2], child_term="小孩")
+        self.assertEqual(v2.subject_tag, "小孩操作展示櫃")
+        self.assertEqual(p_horse2.place_hint, "室內兒童遊戲區")
+        self.assertEqual(p_horse2.event_theme, "")
+        self.assertEqual(p_bun1.subject_tag, "小孩在大型兔子雕像前")
+
+        # 3. Minority dining theme should not hijack outing folder theme
+        themed_members = [
+            MediaItem(relative_path=f"a{i}.jpg", orig_name=f"a{i}.jpg", event_theme="兒童活動") for i in range(4)
+        ] + [
+            MediaItem(relative_path="d1.jpg", orig_name="d1.jpg", event_theme="餐廳聚餐"),
+        ]
+        self.assertEqual(_select_group_event_theme(themed_members, "小孩"), "親子遊玩")
+
 
 if __name__ == "__main__":
     unittest.main()

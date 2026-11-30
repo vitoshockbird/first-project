@@ -25,6 +25,43 @@ from shared.rules_config import OrganizerRules
 from shared.schemas import MediaItem, utc_now_iso, write_json_atomic
 
 _GENERIC_DATE_RE = re.compile(r"^(?:19|20)\d{2}(?:[-_]?(?:0[1-9]|1[0-2]))?(?:[-_]?(?:0[1-9]|[12]\d|3[01]))?$")
+_DINING_THEME_TOKENS = ("餐廳", "用餐", "聚餐")
+_THEME_NORMALIZATION = {
+    "兒童遊戲": "親子遊玩",
+    "小孩遊戲": "親子遊玩",
+    "兒童活動": "親子遊玩",
+    "小孩活動": "親子遊玩",
+    "兒童節慶": "親子遊玩",
+    "小孩節慶": "親子遊玩",
+    "家庭遊戲時間": "親子遊玩",
+    "學習與遊戲": "親子遊玩",
+    "室內遊戲": "親子遊玩",
+    "家庭旅遊": "親子出遊",
+    "逛街遊玩": "親子出遊",
+    "購物": "逛街出遊",
+}
+
+
+def _select_group_event_theme(members: list[MediaItem], child_term: str) -> str:
+    """Choose a balanced, natural folder theme; prevent minority dining guesses from hijacking a whole outing."""
+    raw_themes: list[str] = []
+    for m in members:
+        t = sanitize_segment(normalize_memory_phrase(m.event_theme, child_term), fallback="")
+        if not t or t in ("居家日常", "家庭日常", "日常生活", "日常活動"):
+            continue
+        t = _THEME_NORMALIZATION.get(t, t)
+        raw_themes.append(t)
+    if not raw_themes:
+        return ""
+    counts = Counter(raw_themes)
+    total = len(raw_themes)
+    for theme, cnt in counts.most_common():
+        if any(tok in theme for tok in _DINING_THEME_TOKENS):
+            if cnt >= 2 and (cnt / total) >= 0.35:
+                return theme
+            continue
+        return theme
+    return ""
 
 
 def sanitize_segment(text: str, fallback: str = "") -> str:
@@ -76,7 +113,7 @@ def _memory_subject_label(item: MediaItem, place_label: str, child_term: str) ->
             return subj[:22]
         if subj in hint:
             return hint[:22]
-        return f"{hint}{subj}"[:24]
+        return f"{hint}_{subj}"[:24]
     if subj:
         return subj[:22]
     if hint:
@@ -145,13 +182,7 @@ def run_build_preview_plan_stage(
             year_prefix = "未定年份"
             date_prefix = "未定日期"
 
-        valid_themes = [
-            sanitize_segment(normalize_memory_phrase(m.event_theme, child_term), fallback="")
-            for m in members
-            if clean_vlm_text(m.event_theme)
-        ]
-        valid_themes = [t for t in valid_themes if t and t not in ("居家日常", "家庭日常")]
-        top_theme = Counter(valid_themes).most_common(1)[0][0] if valid_themes else ""
+        top_theme = _select_group_event_theme(members, child_term)
 
         custom_hits = [m.place_name for m in members if m.is_custom_place and m.place_name]
         if custom_hits:
