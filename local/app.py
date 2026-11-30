@@ -1,13 +1,11 @@
-"""Guided 4-Step Windows Tkinter Workbench for Family Album & MP4 Smart Organizer (v2.1).
+"""Modern Guided 4-Step Windows Tkinter Workbench for Family Album & MP4 Smart Organizer (v2.2).
 
-Key v2.1 UX upgrades:
-- Global docked 4-line scrollable Activity Timeline at bottom of the window (visible across all 3 tabs,
-  color-coded ✓ / ⏳ / ✗ with timestamps, showing current step + previous steps + full scrollable history).
-- Multi-folder Upload Queue in Step 1 (queue 1 or many folders, upload sequentially, auto-open Colab once done).
-- Smart Group Rename Dialog in Step 3: rename/merge folder + sync Scheme-A place tag into filenames +
-  one-click learn GPS coordinates into `rules_config.json` custom_places!
-- Streamlined Step 3: auto-saves locally on every edit; one prominent primary button to archive (6-thread
-  parallel server-side safe copy to final_library/).
+Visual & UX craft (pure stdlib tkinter/ttk 'clam' theme, zero heavy GUI deps):
+- Cohesive modern palette: cool slate canvas (#F1F5F9), white cards (#FFFFFF), royal blue primary
+  (#2563EB), Colab orange (#EA580C), emerald archive (#059669), and dark-slate Activity Timeline (#0F172A).
+- Live 4-step pill stepper at the top that highlights the currently active step as you move across tabs.
+- Sleek colored progress bars with percentage badges, zebra-striped tables with semantic status tinting,
+  icon-labeled color-coded partition buttons, and MP4 audio transcript display in the preview panel.
 """
 
 from __future__ import annotations
@@ -44,23 +42,47 @@ from shared.constants import (
 )
 from shared.rules_config import GeoPlace, load_rules, save_rules
 
+# Modern Light Slate + Indigo + Emerald Palette
+CLR_BG = "#F1F5F9"
+CLR_CARD = "#FFFFFF"
+CLR_BORDER = "#CBD5E1"
+CLR_TEXT = "#0F172A"
+CLR_MUTED = "#475569"
+CLR_PRIMARY = "#2563EB"
+CLR_PRIMARY_HOVER = "#1D4ED8"
+CLR_SUCCESS = "#059669"
+CLR_SUCCESS_HOVER = "#047857"
+CLR_COLAB = "#EA580C"
+CLR_COLAB_HOVER = "#C2410C"
+CLR_TIMELINE_BG = "#0F172A"
+
+PARTITION_ICONS = {
+    "life_quarter": "🏡",
+    "event_place": "📍",
+    "vehicle_history": "🏍",
+    "family_issues": "⚠️",
+    "cull_burst": "🎞",
+    "cull_bad_quality": "🌫",
+    "exact_duplicate": "📑",
+    "manual_trash": "🗑",
+}
+
 
 def _guess_place_from_folder_name(folder_name: str) -> str:
-    """Extract likely place token from a folder name like '2024/2024-04-28_新店裕隆城_親子出遊'."""
     leaf = folder_name.strip().rstrip("/").split("/")[-1]
-    # Remove leading date prefix (YYYY-MM-DD_ or YYYY_Q1_)
     cleaned = re.sub(r"^(?:19|20)\d{2}(?:[-_]\d{2}(?:[-_]\d{2})?(?:_\d{2}-\d{2})?|[-_]Q[1-4])[-_]?", "", leaf)
     parts = [p for p in cleaned.split("_") if p and p not in ("生活紀錄", "親子出遊", "家庭紀錄")]
     return parts[0] if parts else cleaned
 
 
 class PhotoOrganizerWorkbench:
-    """Guided 4-step Tkinter workbench with global Activity Timeline and multi-folder queue."""
+    """Modern guided 4-step Tkinter workbench with polished palette, icons, and live stepper."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("家庭相簿與 MP4 智能整理工作台 v2.1")
-        self.root.geometry("1280x860")
+        self.root.title("📷 家庭相簿與 MP4 智能整理工作台 v2.2")
+        self.root.geometry("1300x880")
+        self.root.configure(bg=CLR_BG)
 
         self.config: LocalConfig = load_config()
         self.tracker = TransferTracker(
@@ -70,14 +92,14 @@ class PhotoOrganizerWorkbench:
         )
         self.sync_client = RcloneSyncClient(self.config, self.tracker, log_cb=self._on_rclone_log)
 
-        self.upload_queue: list[tuple[Path, str]] = []  # list of (source_dir, batch_id)
+        self.upload_queue: list[tuple[Path, str]] = []
         self.cloud_batches: dict[str, CloudBatchOverview] = {}
         self.auto_downloaded_batches: set[str] = set()
         self.is_busy = False
         self.is_polling = False
         self._poll_job_id: str | None = None
 
-        # Review workbench state
+        # Review state
         self.active_review_dir: Path | None = None
         self.active_review_batch_id: str = ""
         self.local_fallback_source_dir: Path | None = None
@@ -86,6 +108,7 @@ class PhotoOrganizerWorkbench:
         self.tree_node_filter: dict[str, tuple[str, str]] = {}
         self._photo_ref_top: ImageTk.PhotoImage | None = None
         self._photo_ref_bottom: ImageTk.PhotoImage | None = None
+        self.step_pills: list[tk.Label] = []
 
         self._configure_styles()
         self._build_ui()
@@ -94,93 +117,287 @@ class PhotoOrganizerWorkbench:
         self._schedule_auto_poll(initial=True)
 
     # ------------------------------------------------------------------
-    # Styling & Main Layout
+    # Modern Theme & Styles ('clam' customized)
     # ------------------------------------------------------------------
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
-        style.configure("Primary.TButton", font=("Microsoft JhengHei UI", 10, "bold"), padding=(12, 6))
-        style.configure("StepTitle.TLabelframe.Label", font=("Microsoft JhengHei UI", 10, "bold"), foreground="#1a4d80")
-        style.configure("Banner.TLabel", font=("Microsoft JhengHei UI", 10, "bold"), foreground="#143d66")
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
 
+        base_font = ("Microsoft JhengHei UI", 9)
+        bold_font = ("Microsoft JhengHei UI", 9, "bold")
+        title_font = ("Microsoft JhengHei UI", 10, "bold")
+
+        style.configure(".", font=base_font, background=CLR_BG, foreground=CLR_TEXT)
+        style.configure("TFrame", background=CLR_BG)
+        style.configure("Card.TFrame", background=CLR_CARD)
+        style.configure("TLabel", background=CLR_BG, foreground=CLR_TEXT)
+        style.configure("Card.TLabel", background=CLR_CARD, foreground=CLR_TEXT)
+        style.configure("Muted.TLabel", background=CLR_CARD, foreground=CLR_MUTED)
+        style.configure("Banner.TLabel", background=CLR_CARD, foreground="#1E3A8A", font=title_font)
+
+        style.configure("TCheckbutton", background=CLR_CARD, foreground=CLR_TEXT, font=base_font)
+        style.map("TCheckbutton", background=[("active", CLR_CARD)])
+
+        # Clean white card LabelFrame
+        style.configure(
+            "Card.TLabelframe",
+            background=CLR_CARD,
+            bordercolor=CLR_BORDER,
+            borderwidth=1,
+            relief="solid",
+        )
+        style.configure(
+            "Card.TLabelframe.Label",
+            background=CLR_CARD,
+            foreground="#1E3A8A",
+            font=title_font,
+            padding=(6, 2),
+        )
+
+        # Notebook tabs
+        style.configure("TNotebook", background=CLR_BG, borderwidth=0)
+        style.configure(
+            "TNotebook.Tab",
+            background="#E2E8F0",
+            foreground="#334155",
+            font=bold_font,
+            padding=(16, 8),
+            borderwidth=0,
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", CLR_CARD), ("active", "#CBD5E1")],
+            foreground=[("selected", CLR_PRIMARY)],
+        )
+
+        # Primary, Success, Colab, Secondary buttons
+        def _btn(name: str, bg: str, fg: str, hover: str, border: str = "", font=bold_font, pad=(12, 6)) -> None:
+            style.configure(
+                name,
+                background=bg,
+                foreground=fg,
+                font=font,
+                padding=pad,
+                borderwidth=1 if border else 0,
+                bordercolor=border or bg,
+                focusthickness=0,
+            )
+            style.map(
+                name,
+                background=[("active", hover), ("pressed", hover), ("disabled", "#CBD5E1")],
+                foreground=[("disabled", "#64748B")],
+            )
+
+        _btn("Primary.TButton", CLR_PRIMARY, "#FFFFFF", CLR_PRIMARY_HOVER)
+        _btn("Success.TButton", CLR_SUCCESS, "#FFFFFF", CLR_SUCCESS_HOVER)
+        _btn("Colab.TButton", CLR_COLAB, "#FFFFFF", CLR_COLAB_HOVER)
+        _btn("Secondary.TButton", "#FFFFFF", CLR_TEXT, "#E2E8F0", border=CLR_BORDER, font=base_font, pad=(10, 5))
+
+        # Color-coded partition quick action buttons
+        _btn("PartLife.TButton", "#EFF6FF", "#1D4ED8", "#DBEAFE", border="#93C5FD", pad=(8, 5))
+        _btn("PartEvent.TButton", "#F0FDFA", "#0F766E", "#CCFBF1", border="#5EEAD4", pad=(8, 5))
+        _btn("PartBike.TButton", "#EEF2FF", "#4338CA", "#E0E7FF", border="#A5B4FC", pad=(8, 5))
+        _btn("PartIssue.TButton", "#FFFBEB", "#B45309", "#FEF3C7", border="#FCD34D", pad=(8, 5))
+        _btn("PartBurst.TButton", "#F8FAFC", "#475569", "#E2E8F0", border="#CBD5E1", pad=(8, 5))
+        _btn("PartTrash.TButton", "#FEF2F2", "#B91C1C", "#FEE2E2", border="#FCA5A5", pad=(8, 5))
+
+        # Modern flat progress bars
+        style.configure(
+            "Blue.Horizontal.TProgressbar",
+            troughcolor="#E2E8F0",
+            background=CLR_PRIMARY,
+            bordercolor="#E2E8F0",
+            lightcolor=CLR_PRIMARY,
+            darkcolor=CLR_PRIMARY,
+            thickness=14,
+        )
+        style.configure(
+            "Green.Horizontal.TProgressbar",
+            troughcolor="#E2E8F0",
+            background=CLR_SUCCESS,
+            bordercolor="#E2E8F0",
+            lightcolor=CLR_SUCCESS,
+            darkcolor=CLR_SUCCESS,
+            thickness=14,
+        )
+
+        # Clean modern Treeview
+        style.configure(
+            "Treeview",
+            background=CLR_CARD,
+            fieldbackground=CLR_CARD,
+            foreground=CLR_TEXT,
+            rowheight=27,
+            borderwidth=1,
+            bordercolor=CLR_BORDER,
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#EEF2F7",
+            foreground="#1E293B",
+            font=bold_font,
+            padding=(6, 6),
+            relief="flat",
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", "#DBEAFE")],
+            foreground=[("selected", "#1E3A8A")],
+        )
+
+    # ------------------------------------------------------------------
+    # Main Window Construction
+    # ------------------------------------------------------------------
     def _build_ui(self) -> None:
-        # Top Guided Workflow Header + Compact Settings Button
-        header = ttk.Frame(self.root, padding=(10, 8, 10, 4))
-        header.pack(fill=tk.X)
+        # Elevated Top Header Bar (Stepper Pills + Quota + Settings)
+        top_card = tk.Frame(self.root, bg=CLR_CARD, highlightbackground=CLR_BORDER, highlightthickness=1)
+        top_card.pack(fill=tk.X, padx=12, pady=(10, 6))
 
-        ttk.Label(
-            header,
-            text="操作流程：  ① 加入資料夾上傳  ➜  ② 開 Colab 分析  ➜  ③ 審核與雲端歸檔  ➜  ④ 完工分批下載回本機",
-            style="Banner.TLabel",
-        ).pack(side=tk.LEFT)
-        ttk.Button(header, text="⚙ 連線與進階設定", command=self._open_settings_dialog).pack(side=tk.RIGHT)
+        top_row = tk.Frame(top_card, bg=CLR_CARD)
+        top_row.pack(fill=tk.X, padx=12, pady=(8, 4))
+
+        stepper = tk.Frame(top_row, bg=CLR_CARD)
+        stepper.pack(side=tk.LEFT)
+
+        step_names = [
+            " ① 上傳照片 ",
+            " ② Colab 分析 ",
+            " ③ 審核與歸檔 ",
+            " ④ 完工下載 ",
+        ]
+        self.step_pills = []
+        for idx, text in enumerate(step_names):
+            lbl = tk.Label(
+                stepper,
+                text=text,
+                font=("Microsoft JhengHei UI", 9, "bold"),
+                padx=10,
+                pady=4,
+                bg="#E2E8F0",
+                fg="#475569",
+            )
+            lbl.pack(side=tk.LEFT)
+            self.step_pills.append(lbl)
+            if idx < len(step_names) - 1:
+                tk.Label(stepper, text=" ➜ ", bg=CLR_CARD, fg="#94A3B8", font=("Microsoft JhengHei UI", 9, "bold")).pack(
+                    side=tk.LEFT
+                )
+
+        ttk.Button(top_row, text="⚙ 連線與進階設定", style="Secondary.TButton", command=self._open_settings_dialog).pack(
+            side=tk.RIGHT
+        )
 
         self.quota_var = tk.StringVar(value="")
-        self.quota_label = ttk.Label(self.root, textvariable=self.quota_var, foreground="#1f4e79", padding=(12, 0, 12, 4))
-        self.quota_label.pack(fill=tk.X)
+        self.quota_label = tk.Label(
+            top_card,
+            textvariable=self.quota_var,
+            bg=CLR_CARD,
+            fg="#1D4ED8",
+            font=("Microsoft JhengHei UI", 9),
+            anchor=tk.W,
+        )
+        self.quota_label.pack(fill=tk.X, padx=14, pady=(0, 7))
 
-        # 3 Sequential Numbered Tabs
+        # 3 Sequential Tabs
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 6))
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=12, pady=(2, 6))
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         self.tab_upload = ttk.Frame(self.notebook, padding=10)
         self.tab_review = ttk.Frame(self.notebook, padding=10)
         self.tab_download = ttk.Frame(self.notebook, padding=10)
 
-        self.notebook.add(self.tab_upload, text="  ① 上傳與雲端分析（步驟 1～2）  ")
-        self.notebook.add(self.tab_review, text="  ② 審核微調與雲端歸檔（步驟 3）  ")
-        self.notebook.add(self.tab_download, text="  ③ 完工分批下載回本機（步驟 4）  ")
+        self.notebook.add(self.tab_upload, text="  📤 ① 上傳與雲端分析  ")
+        self.notebook.add(self.tab_review, text="  🖼 ② 審核微調與雲端歸檔  ")
+        self.notebook.add(self.tab_download, text="  ⬇ ③ 完工分批下載回本機  ")
 
         self._build_tab_upload()
         self._build_tab_review()
         self._build_tab_download()
+        self._highlight_step_pill(0)
 
-        # Global Docked 4-Line Scrollable Activity Timeline (ALWAYS visible across all tabs!)
-        timeline_frame = ttk.LabelFrame(
-            self.root,
-            text="即時動態紀錄（顯示目前執行狀態與先前步驟，可往上滾動檢視完整歷程）",
-            padding=(8, 4, 8, 6),
-        )
-        timeline_frame.pack(fill=tk.X, padx=10, pady=(0, 8))
+        # Sleek Dark-Slate Global 4-Line Activity Timeline (always visible across all tabs!)
+        tl_card = tk.Frame(self.root, bg=CLR_TIMELINE_BG, highlightbackground="#334155", highlightthickness=1)
+        tl_card.pack(fill=tk.X, padx=12, pady=(0, 10))
 
-        text_row = ttk.Frame(timeline_frame)
-        text_row.pack(fill=tk.BOTH, expand=True)
+        tl_head = tk.Frame(tl_card, bg="#1E293B")
+        tl_head.pack(fill=tk.X)
+        tk.Label(
+            tl_head,
+            text="  📋 即時動態紀錄（目前執行進度與前序步驟｜滑鼠滾輪可查完整歷程）",
+            bg="#1E293B",
+            fg="#CBD5E1",
+            font=("Microsoft JhengHei UI", 8, "bold"),
+            pady=3,
+        ).pack(side=tk.LEFT)
+
+        tl_body = tk.Frame(tl_card, bg=CLR_TIMELINE_BG)
+        tl_body.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
         self.activity_text = tk.Text(
-            text_row,
+            tl_body,
             height=4,
             state=tk.DISABLED,
             wrap=tk.WORD,
             font=("Microsoft JhengHei UI", 9),
-            background="#fafbfd",
+            bg=CLR_TIMELINE_BG,
+            fg="#E2E8F0",
+            relief=tk.FLAT,
+            borderwidth=0,
+            insertbackground="#FFFFFF",
         )
-        sb = ttk.Scrollbar(text_row, orient=tk.VERTICAL, command=self.activity_text.yview)
+        sb = ttk.Scrollbar(tl_body, orient=tk.VERTICAL, command=self.activity_text.yview)
         self.activity_text.configure(yscrollcommand=sb.set)
         self.activity_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.activity_text.tag_configure("ok", foreground="#1b6e35")
-        self.activity_text.tag_configure("run", foreground="#15508c")
-        self.activity_text.tag_configure("err", foreground="#b00020")
-        self.activity_text.tag_configure("info", foreground="#444444")
+        self.activity_text.tag_configure("ts", foreground="#94A3B8")
+        self.activity_text.tag_configure("ok", foreground="#34D399")
+        self.activity_text.tag_configure("run", foreground="#38BDF8")
+        self.activity_text.tag_configure("err", foreground="#FB7185")
+        self.activity_text.tag_configure("info", foreground="#E2E8F0")
+
+    def _highlight_step_pill(self, active_tab_idx: int) -> None:
+        # Tab 0 highlights steps 1 & 2, Tab 1 highlights step 3, Tab 2 highlights step 4
+        active_indices = {0: {0, 1}, 1: {2}, 2: {3}}.get(active_tab_idx, {0})
+        for idx, lbl in enumerate(self.step_pills):
+            if idx in active_indices:
+                lbl.configure(bg=CLR_PRIMARY, fg="#FFFFFF")
+            elif idx < min(active_indices):
+                lbl.configure(bg="#D1FAE5", fg="#065F46")
+            else:
+                lbl.configure(bg="#E2E8F0", fg="#64748B")
+
+    def _on_tab_changed(self, _event=None) -> None:
+        self._highlight_step_pill(self.notebook.index(self.notebook.select()))
 
     # ------------------------------------------------------------------
-    # Tab 1: Step 1 (Multi-Folder Upload Queue) + Step 2 (Colab & Monitor)
+    # Tab 1: Step 1 (Upload Queue) + Step 2 (Colab & Live Monitor)
     # ------------------------------------------------------------------
     def _build_tab_upload(self) -> None:
         step1 = ttk.LabelFrame(
             self.tab_upload,
-            text="步驟 1：加入一個或多個本機資料夾，一鍵排隊上傳至雲端（支援照片＋MP4、自動排除 .trashed*）",
-            style="StepTitle.TLabelframe",
+            text="📤 步驟 1：加入照片／MP4 資料夾並上傳至雲端（自動排除 Android .trashed*）",
+            style="Card.TLabelframe",
             padding=10,
         )
         step1.pack(fill=tk.X, pady=(0, 10))
 
         self.auto_open_colab_var = tk.BooleanVar(value=self.config.auto_open_colab_after_upload)
 
-        q_top = ttk.Frame(step1)
-        q_top.pack(fill=tk.X, pady=(0, 6))
-        ttk.Button(q_top, text="➕ 加入照片資料夾...", command=self._on_add_folder_to_queue).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(q_top, text="移除選取", command=self._on_remove_queue_item).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(q_top, text="清空清單", command=self._on_clear_queue).pack(side=tk.LEFT, padx=(0, 14))
+        q_top = ttk.Frame(step1, style="Card.TFrame")
+        q_top.pack(fill=tk.X, pady=(0, 8))
+        ttk.Button(q_top, text="➕ 加入資料夾...", style="Secondary.TButton", command=self._on_add_folder_to_queue).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(q_top, text="✖ 移除選取", style="Secondary.TButton", command=self._on_remove_queue_item).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        ttk.Button(q_top, text="清空", style="Secondary.TButton", command=self._on_clear_queue).pack(
+            side=tk.LEFT, padx=(0, 14)
+        )
         ttk.Button(
             q_top,
             text="▶ 步驟 1：掃描並上傳全部至雲端",
@@ -199,16 +416,16 @@ class PhotoOrganizerWorkbench:
         self.queue_tree.heading("batch_id", text="批次 ID")
         self.queue_tree.heading("folder_path", text="本機來源資料夾")
         self.queue_tree.heading("status", text="排程狀態")
-        self.queue_tree.column("batch_id", width=220)
-        self.queue_tree.column("folder_path", width=620)
-        self.queue_tree.column("status", width=160)
+        self.queue_tree.column("batch_id", width=230)
+        self.queue_tree.column("folder_path", width=650)
+        self.queue_tree.column("status", width=180)
         self.queue_tree.pack(fill=tk.X)
 
         # Step 2
         step2 = ttk.LabelFrame(
             self.tab_upload,
-            text="步驟 2：於 Colab 啟動 GPU 分析並等待完成（預設跑完立刻自動關 GPU 省算力）",
-            style="StepTitle.TLabelframe",
+            text="☁ 步驟 2：啟動 Colab GPU 分析（含 MP4 語音衝突偵測、Photon 地標反查與 3 圖共識）",
+            style="Card.TLabelframe",
             padding=10,
         )
         step2.pack(fill=tk.BOTH, expand=True)
@@ -216,15 +433,17 @@ class PhotoOrganizerWorkbench:
         self.auto_poll_var = tk.BooleanVar(value=self.config.auto_poll_enabled)
         self.auto_download_var = tk.BooleanVar(value=self.config.auto_download_done_bundle)
 
-        top2 = ttk.Frame(step2)
+        top2 = ttk.Frame(step2, style="Card.TFrame")
         top2.pack(fill=tk.X, pady=(0, 8))
         ttk.Button(
             top2,
-            text="☁ 步驟 2：開啟 Colab Notebook（選 T4/L4 後按 Ctrl+F9）",
-            style="Primary.TButton",
+            text="🟠 步驟 2：開啟 Colab Notebook（選 T4/L4 按 Ctrl+F9）",
+            style="Colab.TButton",
             command=self._on_open_colab,
         ).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Button(top2, text="🔄 立即刷新", command=self._on_refresh_batches).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(top2, text="🔄 立即刷新", style="Secondary.TButton", command=self._on_refresh_batches).pack(
+            side=tk.LEFT, padx=(0, 10)
+        )
         ttk.Checkbutton(
             top2,
             text=f"每 {self.config.auto_poll_interval_sec} 秒自動監控",
@@ -241,128 +460,156 @@ class PhotoOrganizerWorkbench:
         cols = ("batch_id", "state", "stage", "progress", "current_item", "eta", "ready", "done", "archived")
         self.batch_tree = ttk.Treeview(step2, columns=cols, show="headings", height=9)
         col_specs = {
-            "batch_id": ("批次 ID", 190),
-            "state": ("狀態", 95),
-            "stage": ("目前階段", 145),
-            "progress": ("進度", 80),
-            "current_item": ("目前處理項目", 215),
+            "batch_id": ("批次 ID", 195),
+            "state": ("狀態", 100),
+            "stage": ("目前階段", 150),
+            "progress": ("進度", 78),
+            "current_item": ("目前處理項目", 210),
             "eta": ("預估剩餘", 85),
-            "ready": ("已上傳", 55),
-            "done": ("已分析", 55),
-            "archived": ("已歸檔", 55),
+            "ready": ("上傳", 52),
+            "done": ("分析", 52),
+            "archived": ("歸檔", 52),
         }
         for c, (label, w) in col_specs.items():
             self.batch_tree.heading(c, text=label)
             self.batch_tree.column(c, width=w, anchor=tk.W)
+        self.batch_tree.tag_configure("done_row", background="#ECFDF5", foreground="#065F46")
+        self.batch_tree.tag_configure("run_row", background="#EFF6FF", foreground="#1E40AF")
+        self.batch_tree.tag_configure("err_row", background="#FEF2F2", foreground="#991B1B")
+        self.batch_tree.tag_configure("odd_row", background="#F8FAFC")
         self.batch_tree.pack(fill=tk.BOTH, expand=True)
         self.batch_tree.bind("<<TreeviewSelect>>", self._on_select_cloud_batch)
         self.batch_tree.bind("<Double-1>", lambda _e: self._on_enter_step3_review())
 
-        prog_row = ttk.Frame(step2)
-        prog_row.pack(fill=tk.X, pady=(8, 0))
-        self.progress_bar = ttk.Progressbar(prog_row, mode="determinate", maximum=100)
-        self.progress_bar.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
-        self.progress_detail_var = tk.StringVar(value="點選已分析完成（已分析=Y）的批次，雙擊或按右側按鈕進入步驟 3 審核。")
-        ttk.Label(prog_row, textvariable=self.progress_detail_var).pack(side=tk.LEFT, padx=(0, 12))
+        prog_row = ttk.Frame(step2, style="Card.TFrame")
+        prog_row.pack(fill=tk.X, pady=(10, 0))
+        self.progress_bar = ttk.Progressbar(prog_row, mode="determinate", maximum=100, style="Blue.Horizontal.TProgressbar")
+        self.progress_bar.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        self.progress_pct_var = tk.StringVar(value="0%")
+        ttk.Label(prog_row, textvariable=self.progress_pct_var, style="Banner.TLabel", width=5).pack(side=tk.LEFT)
+        self.progress_detail_var = tk.StringVar(value="雙擊或點選已分析完成（分析=✓）的批次進入步驟 3")
+        ttk.Label(prog_row, textvariable=self.progress_detail_var, style="Muted.TLabel").pack(side=tk.LEFT, padx=(6, 12))
         ttk.Button(
             prog_row,
             text="👀 進入步驟 3：審核所選批次 ➜",
-            style="Primary.TButton",
+            style="Success.TButton",
             command=self._on_enter_step3_review,
         ).pack(side=tk.RIGHT)
 
     # ------------------------------------------------------------------
-    # Tab 2: Step 3 (Review, Smart Rename+Geolearn, Auto-save, 6-Thread Archive)
+    # Tab 2: Step 3 (Review, Smart Rename+Geolearn, Single/Dual Preview & Archive)
     # ------------------------------------------------------------------
     def _build_tab_review(self) -> None:
-        top = ttk.Frame(self.tab_review)
-        top.pack(fill=tk.X, pady=(0, 6))
+        header_card = ttk.Frame(self.tab_review, style="Card.TFrame", padding=(10, 8))
+        header_card.pack(fill=tk.X, pady=(0, 6))
 
-        left_info = ttk.Frame(top)
-        left_info.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self.review_banner_var = tk.StringVar(value="尚未載入審核批次：請先在「① 上傳與雲端分析」點選已分析批次並按「進入步驟 3」。")
-        ttk.Label(left_info, textvariable=self.review_banner_var, style="Banner.TLabel").pack(anchor=tk.W)
+        self.review_banner_var = tk.StringVar(value="尚未載入審核批次：請先在「① 上傳與雲端分析」選擇已分析批次並按「進入步驟 3」。")
+        ttk.Label(header_card, textvariable=self.review_banner_var, style="Banner.TLabel").pack(side=tk.LEFT)
 
-        btns_right = ttk.Frame(top)
+        btns_right = ttk.Frame(header_card, style="Card.TFrame")
         btns_right.pack(side=tk.RIGHT)
-        ttk.Button(btns_right, text="☁ 僅暫存雲端", command=self._on_sync_overrides_to_cloud).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(btns_right, text="☁ 僅暫存雲端", style="Secondary.TButton", command=self._on_sync_overrides_to_cloud).pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
         ttk.Button(
             btns_right,
-            text="✅ 步驟 3 完成：確認並執行雲端歸檔（6 執行緒加速）",
-            style="Primary.TButton",
+            text="✅ 步驟 3 完成：確認並執行雲端歸檔（6 執行緒）",
+            style="Success.TButton",
             command=self._on_archive_batch_on_cloud,
         ).pack(side=tk.LEFT)
 
-        self.archive_prog_bar = ttk.Progressbar(self.tab_review, mode="determinate", maximum=100)
-        self.archive_prog_bar.pack(fill=tk.X, pady=(0, 6))
+        bar_row = ttk.Frame(self.tab_review)
+        bar_row.pack(fill=tk.X, pady=(0, 6))
+        self.archive_prog_bar = ttk.Progressbar(
+            bar_row, mode="determinate", maximum=100, style="Green.Horizontal.TProgressbar"
+        )
+        self.archive_prog_bar.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        self.archive_pct_var = tk.StringVar(value="就緒")
+        ttk.Label(bar_row, textvariable=self.archive_pct_var, font=("Microsoft JhengHei UI", 9, "bold"), foreground=CLR_SUCCESS).pack(
+            side=tk.LEFT
+        )
 
         paned = ttk.PanedWindow(self.tab_review, orient=tk.HORIZONTAL)
         paned.pack(fill=tk.BOTH, expand=True)
 
-        # Left pane: Partition & Folder Tree
-        left_pane = ttk.LabelFrame(paned, text="分區與資料夾（改名自動存檔＋可連動改檔名與學新地點）", padding=6)
+        # Left pane
+        left_pane = ttk.LabelFrame(paned, text="📂 分區與資料夾", style="Card.TLabelframe", padding=6)
         self.partition_tree = ttk.Treeview(left_pane, show="tree", selectmode="browse")
         self.partition_tree.pack(fill=tk.BOTH, expand=True)
         self.partition_tree.bind("<<TreeviewSelect>>", self._on_partition_tree_select)
-        ttk.Button(left_pane, text="✏ 整群資料夾改名／合併／記住新地點...", command=self._on_rename_selected_folder).pack(
-            fill=tk.X, pady=(6, 0)
-        )
+        ttk.Button(
+            left_pane,
+            text="✏ 整群資料夾改名／合併／學習地點...",
+            style="Primary.TButton",
+            command=self._on_rename_selected_folder,
+        ).pack(fill=tk.X, pady=(6, 0))
         paned.add(left_pane, weight=2)
 
-        # Middle pane: Multi-select media list + One-click move
-        mid_pane = ttk.LabelFrame(paned, text="媒體清單（可 Ctrl / Shift 多選，所有修改自動即時存檔）", padding=6)
+        # Middle pane
+        mid_pane = ttk.LabelFrame(paned, text="🖼 媒體清單（Ctrl / Shift 多選｜修改自動存檔）", style="Card.TLabelframe", padding=6)
         mcols = ("filename", "type", "taken_at", "score", "tag", "override")
         self.media_tree = ttk.Treeview(mid_pane, columns=mcols, show="headings", selectmode="extended")
         m_specs = {
-            "filename": ("方案 A 建議檔名", 240),
+            "filename": ("方案 A 搜尋檔名", 250),
             "type": ("類型", 46),
             "taken_at": ("拍攝時間", 132),
             "score": ("畫質", 46),
-            "tag": ("記憶點 / 地點 / 車款", 135),
-            "override": ("調整", 50),
+            "tag": ("記憶點 / 地點 / 車款 / 語音", 150),
+            "override": ("調整", 48),
         }
         for c, (label, w) in m_specs.items():
             self.media_tree.heading(c, text=label)
             self.media_tree.column(c, width=w, anchor=tk.W)
+        self.media_tree.tag_configure("odd", background="#F8FAFC")
+        self.media_tree.tag_configure("issue", background="#FFFBEB", foreground="#92400E")
         self.media_tree.pack(fill=tk.BOTH, expand=True)
         self.media_tree.bind("<<TreeviewSelect>>", self._on_media_select)
 
-        action_box = ttk.LabelFrame(mid_pane, text="多選一鍵調整分區（目的地有子資料夾時可手動挑選）", padding=6)
+        action_box = ttk.LabelFrame(mid_pane, text="⚡ 多選一鍵調整分區（目的地有子資料夾時自動彈出選單）", style="Card.TLabelframe", padding=6)
         action_box.pack(fill=tk.X, pady=(6, 0))
         quick_buttons = [
-            ("life_quarter", "→ 季度生活"),
-            ("event_place", "→ 景點事件"),
-            ("vehicle_history", "→ 歷代愛車"),
-            ("family_issues", "→ 家庭問題"),
-            ("cull_burst", "→ 連拍淘汰"),
-            ("manual_trash", "→ 待刪隔離"),
+            ("life_quarter", "🏡 季度生活", "PartLife.TButton"),
+            ("event_place", "📍 景點事件", "PartEvent.TButton"),
+            ("vehicle_history", "🏍 歷代愛車", "PartBike.TButton"),
+            ("family_issues", "⚠️ 家庭問題", "PartIssue.TButton"),
+            ("cull_burst", "🎞 連拍淘汰", "PartBurst.TButton"),
+            ("manual_trash", "🗑 待刪隔離", "PartTrash.TButton"),
         ]
-        for idx, (part_key, label) in enumerate(quick_buttons):
+        for idx, (part_key, label, btn_style) in enumerate(quick_buttons):
             r, c = divmod(idx, 3)
             ttk.Button(
                 action_box,
                 text=label,
+                style=btn_style,
                 command=lambda pk=part_key: self._on_bulk_move_partition(pk),
-            ).grid(row=r, column=c, sticky=tk.EW, padx=3, pady=2)
+            ).grid(row=r, column=c, sticky=tk.EW, padx=3, pady=3)
             action_box.columnconfigure(c, weight=1)
         paned.add(mid_pane, weight=4)
 
-        # Right pane: Smart Single / Dual Comparison Preview
-        self.right_pane = ttk.LabelFrame(paned, text="智慧預覽（單張大圖／連拍自動雙圖對比）", padding=6)
+        # Right pane: Smart Single / Dual Preview + Audio Transcript
+        self.right_pane = ttk.LabelFrame(paned, text="🔍 智慧預覽（單張大圖／連拍雙圖對比）", style="Card.TLabelframe", padding=8)
 
         self.sel_title_var = tk.StringVar(value="點選左側照片或 MP4 檢視預覽")
-        ttk.Label(self.right_pane, textvariable=self.sel_title_var, wraplength=390).pack(anchor=tk.W)
-        self.sel_img_label = ttk.Label(self.right_pane, text="（尚無預覽）", anchor=tk.CENTER, relief=tk.SUNKEN)
-        self.sel_img_label.pack(fill=tk.BOTH, expand=True, pady=(2, 6))
+        ttk.Label(self.right_pane, textvariable=self.sel_title_var, style="Banner.TLabel", wraplength=390).pack(anchor=tk.W)
+        self.sel_img_label = tk.Label(
+            self.right_pane, text="（尚無預覽）", bg="#F8FAFC", fg="#64748B", relief=tk.FLAT, highlightbackground=CLR_BORDER, highlightthickness=1
+        )
+        self.sel_img_label.pack(fill=tk.BOTH, expand=True, pady=(4, 6))
 
-        self.compare_frame = ttk.Frame(self.right_pane)
+        self.compare_frame = ttk.Frame(self.right_pane, style="Card.TFrame")
         self.best_title_var = tk.StringVar(value="")
-        ttk.Label(self.compare_frame, textvariable=self.best_title_var, wraplength=390, foreground="#8a4b00").pack(anchor=tk.W)
-        self.best_img_label = ttk.Label(self.compare_frame, text="", anchor=tk.CENTER, relief=tk.SUNKEN)
-        self.best_img_label.pack(fill=tk.BOTH, expand=True, pady=(2, 6))
+        ttk.Label(self.compare_frame, textvariable=self.best_title_var, style="Card.TLabel", foreground="#B45309", wraplength=390).pack(
+            anchor=tk.W
+        )
+        self.best_img_label = tk.Label(
+            self.compare_frame, text="", bg="#F8FAFC", fg="#64748B", relief=tk.FLAT, highlightbackground=CLR_BORDER, highlightthickness=1
+        )
+        self.best_img_label.pack(fill=tk.BOTH, expand=True, pady=(3, 6))
 
         self.detail_info_var = tk.StringVar(value="")
-        ttk.Label(self.right_pane, textvariable=self.detail_info_var, wraplength=390, justify=tk.LEFT).pack(anchor=tk.W)
+        ttk.Label(self.right_pane, textvariable=self.detail_info_var, style="Muted.TLabel", wraplength=390, justify=tk.LEFT).pack(
+            anchor=tk.W
+        )
         paned.add(self.right_pane, weight=3)
 
     # ------------------------------------------------------------------
@@ -371,91 +618,102 @@ class PhotoOrganizerWorkbench:
     def _build_tab_download(self) -> None:
         info_frame = ttk.LabelFrame(
             self.tab_download,
-            text="步驟 4：專案完工後，分批將雲端最終相簿庫（final_library/）下載回本機",
-            style="StepTitle.TLabelframe",
-            padding=12,
+            text="⬇ 步驟 4：專案完工後，分批將雲端最終相簿庫（final_library/）下載回本機",
+            style="Card.TLabelframe",
+            padding=14,
         )
         info_frame.pack(fill=tk.X, pady=(0, 10))
 
         ttk.Label(
             info_frame,
-            text="所有已歸檔的保留照片與 MP4 都已按「方案 A 完整回憶搜尋命名」整理在 Google Drive 的 final_library/。\n"
-            "等全部批次整理完工後，再從這裡分批慢慢下載回本機硬碟（支援斷點續傳與單日 750 GB 流量保護）。",
+            text="所有已歸檔的保留照片與 MP4 皆按「方案 A 完整回憶搜尋命名」整理在 Google Drive 的 final_library/。\n"
+            "等全部批次整理完工後，再從這裡分批慢慢下載回本機硬碟（內建斷點續傳與單日 750 GB 流量保護）。",
+            style="Muted.TLabel",
             justify=tk.LEFT,
-        ).pack(anchor=tk.W, pady=(0, 10))
+        ).pack(anchor=tk.W, pady=(0, 12))
 
-        self.final_stats_var = tk.StringVar(value="點選「查詢雲端最終相簿庫」以檢視目前已歸檔的總檔案數與容量。")
-        stat_row = ttk.Frame(info_frame)
+        self.final_stats_var = tk.StringVar(value="請點「查詢雲端最終相簿庫」檢視目前已歸檔的總檔案數與容量。")
+        stat_row = ttk.Frame(info_frame, style="Card.TFrame")
         stat_row.pack(fill=tk.X, pady=(0, 10))
-        ttk.Button(stat_row, text="🔄 查詢雲端最終相簿庫", command=self._on_refresh_final_library).pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Label(stat_row, textvariable=self.final_stats_var, font=("Microsoft JhengHei UI", 10, "bold")).pack(side=tk.LEFT)
+        ttk.Button(stat_row, text="🔄 查詢雲端最終相簿庫", style="Secondary.TButton", command=self._on_refresh_final_library).pack(
+            side=tk.LEFT, padx=(0, 10)
+        )
+        ttk.Label(stat_row, textvariable=self.final_stats_var, style="Banner.TLabel").pack(side=tk.LEFT)
 
-        dest_row = ttk.Frame(info_frame)
-        dest_row.pack(fill=tk.X, pady=(0, 12))
+        dest_row = ttk.Frame(info_frame, style="Card.TFrame")
+        dest_row.pack(fill=tk.X, pady=(0, 14))
         self.final_dest_var = tk.StringVar(value=self.config.local_final_download_root)
-        ttk.Label(dest_row, text="本機最終存放資料夾：", width=18).pack(side=tk.LEFT)
+        ttk.Label(dest_row, text="本機最終存放資料夾：", style="Card.TLabel", width=18).pack(side=tk.LEFT)
         ttk.Entry(dest_row, textvariable=self.final_dest_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        ttk.Button(dest_row, text="選擇資料夾...", command=self._on_browse_final_dest).pack(side=tk.LEFT)
+        ttk.Button(dest_row, text="選擇資料夾...", style="Secondary.TButton", command=self._on_browse_final_dest).pack(side=tk.LEFT)
 
-        btn_row = ttk.Frame(info_frame)
+        btn_row = ttk.Frame(info_frame, style="Card.TFrame")
         btn_row.pack(fill=tk.X)
         ttk.Button(
             btn_row,
             text="⬇ 步驟 4：分批下載 final_library/ 回本機（斷點續傳）",
-            style="Primary.TButton",
+            style="Success.TButton",
             command=self._on_download_final_library,
         ).pack(side=tk.LEFT, padx=(0, 12))
         ttk.Button(
             btn_row,
             text="📄 僅下載歸檔搜尋總表 (archive_log.csv)",
+            style="Secondary.TButton",
             command=self._on_download_archive_logs,
         ).pack(side=tk.LEFT)
 
-        folders_frame = ttk.LabelFrame(self.tab_download, text="雲端 final_library/ 目前頂層資料夾清單", padding=8)
+        folders_frame = ttk.LabelFrame(self.tab_download, text="📁 雲端 final_library/ 目前頂層資料夾清單", style="Card.TLabelframe", padding=10)
         folders_frame.pack(fill=tk.BOTH, expand=True)
-        self.final_folders_list = tk.Listbox(folders_frame, font=("Microsoft JhengHei UI", 10))
+        self.final_folders_list = tk.Listbox(
+            folders_frame,
+            font=("Microsoft JhengHei UI", 10),
+            bg="#F8FAFC",
+            fg=CLR_TEXT,
+            relief=tk.FLAT,
+            highlightbackground=CLR_BORDER,
+            highlightthickness=1,
+        )
         self.final_folders_list.pack(fill=tk.BOTH, expand=True)
 
     # ------------------------------------------------------------------
-    # Global Activity Timeline Helpers
+    # Global Dark-Slate Activity Timeline
     # ------------------------------------------------------------------
     def add_activity(self, message: str, level: str = "info") -> None:
-        """Append a timestamped, color-coded event to the global bottom Activity Timeline."""
         icons = {"ok": "✓", "run": "⏳", "err": "✗", "info": "•"}
         icon = icons.get(level, "•")
         ts = datetime.now().strftime("%H:%M:%S")
-        line = f"[{ts}] {icon} {message}\n"
 
         def _insert() -> None:
             self.activity_text.configure(state=tk.NORMAL)
-            self.activity_text.insert(tk.END, line, (level,))
+            self.activity_text.insert(tk.END, f"[{ts}] ", ("ts",))
+            self.activity_text.insert(tk.END, f"{icon} {message}\n", (level,))
             self.activity_text.see(tk.END)
             self.activity_text.configure(state=tk.DISABLED)
 
         self.root.after(0, _insert)
 
     def _on_rclone_log(self, message: str) -> None:
-        # Keep timeline clean: surface progress/milestones/errors without noisy command dumps
         if message.startswith("$ "):
             return
-        if "[錯誤]" in message or "[歸檔失敗]" in message or "[逾時]" in message or "[警告]" in message:
+        if any(k in message for k in ("[錯誤]", "[歸檔失敗]", "[逾時]", "[警告]")):
             self.add_activity(message, level="err")
-        elif "完成" in message or "已下載" in message or "已同步" in message:
+        elif any(k in message for k in ("完成", "已下載", "已同步")):
             self.add_activity(message, level="ok")
         else:
             self.add_activity(message, level="info")
 
     # ------------------------------------------------------------------
-    # Compact Settings Dialog
+    # Settings Dialog
     # ------------------------------------------------------------------
     def _open_settings_dialog(self) -> None:
         dlg = tk.Toplevel(self.root)
-        dlg.title("連線與進階設定")
-        dlg.geometry("560x310")
+        dlg.title("⚙ 連線與進階設定")
+        dlg.geometry("580x320")
+        dlg.configure(bg=CLR_CARD)
         dlg.transient(self.root)
         dlg.grab_set()
 
-        f = ttk.Frame(dlg, padding=14)
+        f = ttk.Frame(dlg, style="Card.TFrame", padding=16)
         f.pack(fill=tk.BOTH, expand=True)
 
         remote_v = tk.StringVar(value=self.config.rclone_remote)
@@ -470,24 +728,26 @@ class PhotoOrganizerWorkbench:
             ("Colab Notebook 網址：", colab_v),
         ]
         for idx, (lbl, var) in enumerate(rows):
-            ttk.Label(f, text=lbl).grid(row=idx, column=0, sticky=tk.W, pady=5, padx=(0, 8))
-            ttk.Entry(f, textvariable=var, width=52).grid(row=idx, column=1, sticky=tk.EW, pady=5)
+            ttk.Label(f, text=lbl, style="Card.TLabel").grid(row=idx, column=0, sticky=tk.W, pady=6, padx=(0, 8))
+            ttk.Entry(f, textvariable=var, width=54).grid(row=idx, column=1, sticky=tk.EW, pady=6)
         f.columnconfigure(1, weight=1)
 
-        util_row = ttk.Frame(f)
+        util_row = ttk.Frame(f, style="Card.TFrame")
         util_row.grid(row=4, column=0, columnspan=2, sticky=tk.EW, pady=(12, 8))
         ttk.Button(
             util_row,
-            text="開啟本機既有審核快取目錄...",
+            text="📂 開啟本機既有審核快取目錄...",
+            style="Secondary.TButton",
             command=lambda: (dlg.destroy(), self._on_open_local_review_dir()),
         ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(
             util_row,
-            text="指定本機原圖預覽備援目錄...",
+            text="🖼 指定本機原圖預覽備援...",
+            style="Secondary.TButton",
             command=lambda: (dlg.destroy(), self._on_choose_fallback_source()),
         ).pack(side=tk.LEFT)
 
-        btn_row = ttk.Frame(f)
+        btn_row = ttk.Frame(f, style="Card.TFrame")
         btn_row.grid(row=5, column=0, columnspan=2, sticky=tk.E, pady=(12, 0))
 
         def on_save() -> None:
@@ -501,7 +761,7 @@ class PhotoOrganizerWorkbench:
             dlg.destroy()
 
         ttk.Button(btn_row, text="儲存設定", style="Primary.TButton", command=on_save).pack(side=tk.RIGHT, padx=(8, 0))
-        ttk.Button(btn_row, text="取消", command=dlg.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btn_row, text="取消", style="Secondary.TButton", command=dlg.destroy).pack(side=tk.RIGHT)
 
     # ------------------------------------------------------------------
     # Background Runner & Quota
@@ -544,12 +804,13 @@ class PhotoOrganizerWorkbench:
     def _refresh_quota_banner(self) -> None:
         snap = self.tracker.get_today_snapshot()
         text = (
-            f"Drive 專案：{self.config.remote_root()}  ｜  今日上傳：{snap.uploaded_gb:.2f} GB  ｜  "
-            f"今日下載：{snap.downloaded_gb:.2f} GB / 軟上限 {snap.soft_cap_gb:.0f} GB（單日上限約 {snap.hard_limit_gb:.0f} GB）"
+            f"☁ Drive 專案：{self.config.remote_root()}    ｜    "
+            f"⬆ 今日上傳：{snap.uploaded_gb:.2f} GB    ｜    "
+            f"⬇ 今日下載：{snap.downloaded_gb:.2f} GB / 軟上限 {snap.soft_cap_gb:.0f} GB（單日上限約 {snap.hard_limit_gb:.0f} GB）"
         )
-        color = "#b00020" if snap.is_download_capped else ("#b26a00" if snap.is_download_warning else "#1f4e79")
+        color = "#DC2626" if snap.is_download_capped else ("#D97706" if snap.is_download_warning else "#1D4ED8")
         self.quota_var.set(text)
-        self.quota_label.configure(foreground=color)
+        self.quota_label.configure(fg=color)
 
     def _persist_toggle_prefs(self) -> None:
         self.config.auto_poll_enabled = bool(self.auto_poll_var.get())
@@ -559,14 +820,14 @@ class PhotoOrganizerWorkbench:
         save_config(self.config)
 
     # ------------------------------------------------------------------
-    # Tab 1 Handlers (Step 1 Multi-Folder Queue + Step 2 Monitor)
+    # Tab 1 Handlers
     # ------------------------------------------------------------------
     def _refresh_queue_tree(self, statuses: dict[str, str] | None = None) -> None:
         statuses = statuses or {}
         for item in self.queue_tree.get_children():
             self.queue_tree.delete(item)
         for src, bid in self.upload_queue:
-            self.queue_tree.insert("", tk.END, iid=bid, values=(bid, str(src), statuses.get(bid, "等待上傳")))
+            self.queue_tree.insert("", tk.END, iid=bid, values=(bid, str(src), statuses.get(bid, "⏳ 等待上傳")))
 
     def _on_add_folder_to_queue(self) -> None:
         chosen = filedialog.askdirectory(title="選擇要加入上傳排程的本機照片／MP4 資料夾")
@@ -599,17 +860,17 @@ class PhotoOrganizerWorkbench:
         rules_path = Path(self.config.rules_config_path)
 
         def task() -> None:
-            statuses: dict[str, str] = {bid: "等待中" for _, bid in queue_copy}
+            statuses: dict[str, str] = {bid: "⏳ 等待中" for _, bid in queue_copy}
             total_q = len(queue_copy)
             uploaded_any = False
             for idx, (src_path, bid) in enumerate(queue_copy, start=1):
-                statuses[bid] = f"掃描與上傳中 ({idx}/{total_q})"
+                statuses[bid] = f"⏳ 上傳中 ({idx}/{total_q})"
                 self.root.after(0, lambda s=dict(statuses): self._refresh_queue_tree(s))
                 self.add_activity(f"步驟 1（{idx}/{total_q}）掃描並上傳 {bid}...", level="run")
 
                 manifest = scan_source_folder(src_path, batch_id=bid)
                 if manifest.total_files == 0:
-                    statuses[bid] = "略過（無支援媒體）"
+                    statuses[bid] = "✖ 無支援媒體"
                     self.add_activity(f"資料夾 {src_path} 無支援的照片或 MP4，已略過。", level="err")
                     continue
                 gb = manifest.total_bytes / BYTES_PER_GB
@@ -696,12 +957,21 @@ class PhotoOrganizerWorkbench:
         self.cloud_batches = {b.batch_id: b for b in batches}
         for item in self.batch_tree.get_children():
             self.batch_tree.delete(item)
-        for b in batches:
+        for idx, b in enumerate(batches):
             prog = f"{b.processed_count}/{b.total_count}" if b.total_count else "-"
+            if b.state in ("completed", "archived"):
+                tag = ("done_row",)
+            elif b.state == "running":
+                tag = ("run_row",)
+            elif b.state == "failed":
+                tag = ("err_row",)
+            else:
+                tag = ("odd_row",) if idx % 2 else ()
             self.batch_tree.insert(
                 "",
                 tk.END,
                 iid=b.batch_id,
+                tags=tag,
                 values=(
                     b.batch_id,
                     b.state,
@@ -709,9 +979,9 @@ class PhotoOrganizerWorkbench:
                     prog,
                     b.current_item,
                     b.eta_text,
-                    "Y" if b.has_ready_flag else "N",
-                    "Y" if b.has_done_flag else "N",
-                    "Y" if b.has_archived_flag else "N",
+                    "✓" if b.has_ready_flag else "-",
+                    "✓" if b.has_done_flag else "-",
+                    "✓" if b.has_archived_flag else "-",
                 ),
             )
         if selected and selected[0] in self.cloud_batches:
@@ -727,14 +997,13 @@ class PhotoOrganizerWorkbench:
             return
         pct = (b.processed_count / b.total_count * 100.0) if b.total_count > 0 else 0.0
         self.progress_bar["value"] = pct
-        self.progress_detail_var.set(
-            f"{b.batch_id}｜{b.state}｜{b.processed_count}/{b.total_count} ({pct:.0f}%)｜ETA: {b.eta_text}"
-        )
+        self.progress_pct_var.set(f"{pct:.0f}%")
+        self.progress_detail_var.set(f"{b.batch_id}｜{b.state}｜{b.processed_count}/{b.total_count}｜ETA: {b.eta_text}")
 
     def _on_enter_step3_review(self) -> None:
         sel = self.batch_tree.selection()
         if not sel:
-            messagebox.showwarning("請選擇批次", "請先在列表中點選一個已分析完成（已分析=Y）的批次。")
+            messagebox.showwarning("請選擇批次", "請先在列表中點選一個已分析完成（分析=✓）的批次。")
             return
         batch_id = sel[0]
         cache_root = Path(self.config.local_review_cache_root)
@@ -770,7 +1039,7 @@ class PhotoOrganizerWorkbench:
             self._on_media_select()
 
     # ------------------------------------------------------------------
-    # Tab 2 Handlers (Step 3: Smart Rename+Place Sync, Preview & 6-Thread Archive)
+    # Tab 2 Handlers (Step 3)
     # ------------------------------------------------------------------
     def _load_review_directory(self, review_dir: Path, batch_id: str) -> None:
         db_path = review_dir / FILE_CATALOG_DB
@@ -788,9 +1057,10 @@ class PhotoOrganizerWorkbench:
 
         self.review_by_path = {r["relative_path"]: r for r in self.review_records}
         self.archive_prog_bar["value"] = 0
+        self.archive_pct_var.set("就緒")
         self._rebuild_partition_tree()
         self.notebook.select(self.tab_review)
-        self.add_activity(f"已開啟批次 {batch_id} 審核工作台（共 {len(self.review_records)} 筆；修改自動存檔，滿意後按「確認並執行雲端歸檔」）。", level="ok")
+        self.add_activity(f"已開啟批次 {batch_id} 審核工作台（共 {len(self.review_records)} 筆；修改自動存檔）。", level="ok")
 
     def _rebuild_partition_tree(self) -> None:
         for node in self.partition_tree.get_children():
@@ -807,7 +1077,8 @@ class PhotoOrganizerWorkbench:
 
         for part_key in ALL_PARTITIONS:
             cnt = part_totals.get(part_key, 0)
-            label = f"{PARTITION_LABELS_ZH.get(part_key, part_key)} ({cnt})"
+            icon = PARTITION_ICONS.get(part_key, "📁")
+            label = f"{icon} {PARTITION_LABELS_ZH.get(part_key, part_key)} ({cnt})"
             p_iid = f"PART::{part_key}"
             self.partition_tree.insert("", tk.END, iid=p_iid, text=label, open=(cnt > 0))
             self.tree_node_filter[p_iid] = (part_key, "")
@@ -820,7 +1091,7 @@ class PhotoOrganizerWorkbench:
         keep_cnt = sum(1 for r in self.review_records if r["effective_partition"] in ARCHIVE_KEEP_PARTITIONS)
         if self.active_review_batch_id:
             self.review_banner_var.set(
-                f"步驟 3 審核中：{self.active_review_batch_id}（共 {len(self.review_records)} 筆｜預計歸檔保留 {keep_cnt} 筆｜修改自動即時存檔）"
+                f"🖼 步驟 3 審核：{self.active_review_batch_id}（共 {len(self.review_records)} 筆｜保留歸檔 {keep_cnt} 筆）"
             )
 
     def _on_partition_tree_select(self, _event=None) -> None:
@@ -839,8 +1110,8 @@ class PhotoOrganizerWorkbench:
     def _populate_media_tree(self, records: list[dict[str, Any]]) -> None:
         for item in self.media_tree.get_children():
             self.media_tree.delete(item)
-        for rec in records:
-            tags = [
+        for idx, rec in enumerate(records):
+            tags_info = [
                 x
                 for x in (
                     rec.get("effective_vehicle"),
@@ -850,17 +1121,19 @@ class PhotoOrganizerWorkbench:
                 )
                 if x
             ]
+            row_tag = ("issue",) if rec.get("effective_partition") == "family_issues" else (("odd",) if idx % 2 else ())
             self.media_tree.insert(
                 "",
                 tk.END,
                 iid=rec["relative_path"],
+                tags=row_tag,
                 values=(
                     rec["effective_filename"],
-                    "MP4" if rec["media_type"] == "video" else "照片",
+                    "🎬 MP4" if rec["media_type"] == "video" else "📷 照片",
                     rec["taken_at"][:19] if rec["taken_at"] else "-",
                     f"{rec['cull_score']:.0f}",
-                    " / ".join(dict.fromkeys(tags))[:38],
-                    "已改" if rec["has_override"] else "",
+                    " / ".join(dict.fromkeys(tags_info))[:40],
+                    "✓" if rec["has_override"] else "",
                 ),
             )
 
@@ -933,13 +1206,13 @@ class PhotoOrganizerWorkbench:
 
         if show_dual:
             ref_rec = self.review_by_path[ref_path]
-            self._photo_ref_top = self._load_thumb_photo(rec, max_w=375, max_h=220)
-            self._photo_ref_bottom = self._load_thumb_photo(ref_rec, max_w=375, max_h=220)
+            self._photo_ref_top = self._load_thumb_photo(rec, max_w=380, max_h=215)
+            self._photo_ref_bottom = self._load_thumb_photo(ref_rec, max_w=380, max_h=215)
             self.sel_img_label.configure(image=self._photo_ref_top or "", text="" if self._photo_ref_top else "（無縮圖）")
             self.best_img_label.configure(image=self._photo_ref_bottom or "", text="" if self._photo_ref_bottom else "（無對照圖）")
             diff = rec["cull_score"] - float(rec.get("best_ref_score") or ref_rec["cull_score"])
             self.best_title_var.set(
-                f"對照同組最佳照：{ref_rec['orig_name']}｜分數：{ref_rec['cull_score']:.1f}（差值 {diff:+.1f}）"
+                f"⭐ 對照同組最佳照：{ref_rec['orig_name']}｜分數：{ref_rec['cull_score']:.1f}（差值 {diff:+.1f}）"
             )
             if not self.compare_frame.winfo_ismapped():
                 self.compare_frame.pack(fill=tk.BOTH, expand=True, before=self.right_pane.winfo_children()[-1])
@@ -947,22 +1220,24 @@ class PhotoOrganizerWorkbench:
             if self.compare_frame.winfo_ismapped():
                 self.compare_frame.pack_forget()
             self._photo_ref_bottom = None
-            self._photo_ref_top = self._load_thumb_photo(rec, max_w=400, max_h=410)
+            self._photo_ref_top = self._load_thumb_photo(rec, max_w=410, max_h=410)
             self.sel_img_label.configure(image=self._photo_ref_top or "", text="" if self._photo_ref_top else "（尚無縮圖）")
 
-        kind_note = "（MP4 四格預覽）" if rec["media_type"] == "video" else ""
+        kind_note = "🎬 MP4 四格預覽" if rec["media_type"] == "video" else "📷 照片"
         self.sel_title_var.set(
-            f"{rec['orig_name']} {kind_note}｜畫質：{rec['cull_score']:.1f}｜來源：{rec['time_source']}"
+            f"{kind_note}｜{rec['orig_name']}（畫質 {rec['cull_score']:.0f}｜{rec['time_source']}）"
         )
-        self.detail_info_var.set(
-            f"資料夾：{rec['effective_folder']}\n"
-            f"方案 A 檔名：{rec['effective_filename']}\n"
-            f"地點：{rec['place_name'] or '-'}｜記憶點：{rec.get('subject_tag') or rec.get('scene_tag') or '-'}\n"
-            f"愛車：{rec['effective_vehicle'] or '-'} (Tier {rec['vehicle_tier']})｜家庭問題：{rec['family_issue_reason'] or '無'}"
-        )
+        lines = [
+            f"📁 資料夾：{rec['effective_folder']}",
+            f"🏷 方案 A 檔名：{rec['effective_filename']}",
+            f"📍 地點：{rec['place_name'] or '-'}｜記憶點：{rec.get('subject_tag') or rec.get('scene_tag') or '-'}",
+            f"🏍 愛車：{rec['effective_vehicle'] or '-'} (Tier {rec['vehicle_tier']})｜⚠️ 家庭問題：{rec['family_issue_reason'] or '無'}",
+        ]
+        if rec.get("audio_transcript"):
+            lines.append(f"🎤 語音內容：{rec['audio_transcript'][:90]}")
+        self.detail_info_var.set("\n".join(lines))
 
     def _on_rename_selected_folder(self) -> None:
-        """Smart group rename dialog: rename/merge + sync Scheme-A filenames + learn GPS custom_place."""
         if not self.active_review_dir:
             return
         sel = self.partition_tree.selection()
@@ -980,18 +1255,19 @@ class PhotoOrganizerWorkbench:
         gps_points = [(r["lat"], r["lon"]) for r in group_recs if r.get("lat") is not None and r.get("lon") is not None]
 
         dlg = tk.Toplevel(self.root)
-        dlg.title("整群資料夾改名／連動改檔名／記住新地點")
-        dlg.geometry("540x255")
+        dlg.title("✏ 整群資料夾改名／連動改檔名／學習新地點")
+        dlg.geometry("560x265")
+        dlg.configure(bg=CLR_CARD)
         dlg.transient(self.root)
         dlg.grab_set()
 
-        frame = ttk.Frame(dlg, padding=14)
+        frame = ttk.Frame(dlg, style="Card.TFrame", padding=16)
         frame.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(frame, text=f"目前資料夾（共 {len(group_recs)} 筆，輸入既有同名可直接合併）：").pack(anchor=tk.W)
+        ttk.Label(frame, text=f"目前資料夾（共 {len(group_recs)} 筆，輸入既有同名可直接合併）：", style="Card.TLabel").pack(anchor=tk.W)
         folder_var = tk.StringVar(value=current_folder)
         folder_entry = ttk.Entry(frame, textvariable=folder_var, width=64)
-        folder_entry.pack(fill=tk.X, pady=(4, 10))
+        folder_entry.pack(fill=tk.X, pady=(6, 10))
         folder_entry.focus_set()
 
         sync_place_var = tk.BooleanVar(value=True)
@@ -1004,21 +1280,21 @@ class PhotoOrganizerWorkbench:
 
         folder_var.trace_add("write", on_folder_typed)
 
-        row_sync = ttk.Frame(frame)
+        row_sync = ttk.Frame(frame, style="Card.TFrame")
         row_sync.pack(fill=tk.X, pady=(0, 8))
         ttk.Checkbutton(row_sync, text="同步更新這群檔名中的地點標籤為：", variable=sync_place_var).pack(side=tk.LEFT)
         ttk.Entry(row_sync, textvariable=place_tag_var, width=22).pack(side=tk.LEFT, padx=(4, 0))
 
         learn_gps_var = tk.BooleanVar(value=False)
         gps_text = (
-            f"同時記住此群組 GPS 座標（共 {len(gps_points)} 筆定位）為上述地點（存入 rules_config.json，下次自動辨識！）"
+            f"📍 同時記住此群組 GPS（{len(gps_points)} 筆定位）為上述地點（存入 rules_config.json，下次自動辨識！）"
             if gps_points
             else "（此群組無 GPS 座標，無法學習新地點）"
         )
         gps_chk = ttk.Checkbutton(frame, text=gps_text, variable=learn_gps_var)
         if not gps_points:
             gps_chk.configure(state=tk.DISABLED)
-        gps_chk.pack(anchor=tk.W, pady=(0, 12))
+        gps_chk.pack(anchor=tk.W, pady=(0, 14))
 
         result: dict[str, Any] = {"ok": False}
 
@@ -1029,10 +1305,10 @@ class PhotoOrganizerWorkbench:
             result["learn_gps"] = bool(learn_gps_var.get() and gps_points)
             dlg.destroy()
 
-        btns = ttk.Frame(frame)
+        btns = ttk.Frame(frame, style="Card.TFrame")
         btns.pack(fill=tk.X)
         ttk.Button(btns, text="確定套用（自動存檔）", style="Primary.TButton", command=on_confirm).pack(side=tk.RIGHT, padx=(8, 0))
-        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="取消", style="Secondary.TButton", command=dlg.destroy).pack(side=tk.RIGHT)
         dlg.bind("<Return>", lambda _e: on_confirm())
         self.root.wait_window(dlg)
 
@@ -1055,7 +1331,7 @@ class PhotoOrganizerWorkbench:
         msg = f"已將「{current_folder}」（{moved_count} 筆）改名為「{new_folder}」"
         if sync_place:
             msg += f"，並連動更新全部檔名地點為「{sync_place}」"
-        self.add_activity(msg + "（已自動存檔）。", level="ok")
+        self.add_activity(msg + "（自動存檔完成）。", level="ok")
 
         if result["learn_gps"] and sync_place:
             med_lat = round(float(median([p[0] for p in gps_points])), 6)
@@ -1066,7 +1342,7 @@ class PhotoOrganizerWorkbench:
             rules.custom_places.append(GeoPlace(name=sync_place, lat=med_lat, lon=med_lon, radius_meters=300.0))
             save_rules(rules, rules_path)
             self.add_activity(
-                f"已學習新地點「{sync_place}」({med_lat}, {med_lon}, 半徑 300m) 存入 rules_config.json，未來自動辨識！",
+                f"已學習新地點「{sync_place}」({med_lat}, {med_lon}, 半徑 300m) 存入 rules_config.json！",
                 level="ok",
             )
 
@@ -1087,21 +1363,22 @@ class PhotoOrganizerWorkbench:
     ) -> str | None:
         dlg = tk.Toplevel(self.root)
         dlg.title(title)
-        dlg.geometry("480x160")
+        dlg.geometry("490x165")
+        dlg.configure(bg=CLR_CARD)
         dlg.transient(self.root)
         dlg.grab_set()
 
         result: dict[str, str | None] = {"value": None}
-        frame = ttk.Frame(dlg, padding=12)
+        frame = ttk.Frame(dlg, style="Card.TFrame", padding=14)
         frame.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(frame, text=prompt, wraplength=450).pack(anchor=tk.W, pady=(0, 8))
+        ttk.Label(frame, text=prompt, style="Card.TLabel", wraplength=460).pack(anchor=tk.W, pady=(0, 8))
         var = tk.StringVar(value=default_value)
         combo = ttk.Combobox(frame, textvariable=var, values=existing_folders, width=58)
         combo.pack(fill=tk.X, pady=(0, 12))
         combo.focus_set()
 
-        btns = ttk.Frame(frame)
+        btns = ttk.Frame(frame, style="Card.TFrame")
         btns.pack(fill=tk.X)
 
         def on_ok() -> None:
@@ -1111,7 +1388,7 @@ class PhotoOrganizerWorkbench:
             dlg.destroy()
 
         ttk.Button(btns, text="確定", style="Primary.TButton", command=on_ok).pack(side=tk.RIGHT, padx=(6, 0))
-        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="取消", style="Secondary.TButton", command=dlg.destroy).pack(side=tk.RIGHT)
         dlg.bind("<Return>", lambda _e: on_ok())
         self.root.wait_window(dlg)
         return result["value"]
@@ -1221,15 +1498,15 @@ class PhotoOrganizerWorkbench:
 
         def task() -> None:
             self.add_activity(f"正在暫存批次 {bid} 的審核進度至雲端...", level="run")
-            self.root.after(0, lambda: self.archive_prog_bar.configure(value=40))
+            self.root.after(0, lambda: (self.archive_prog_bar.configure(value=40), self.archive_pct_var.set("同步中...")))
             self.sync_client.upload_review_overrides(bid, overrides_path)
-            self.root.after(0, lambda: self.archive_prog_bar.configure(value=100))
+            self.root.after(0, lambda: (self.archive_prog_bar.configure(value=100), self.archive_pct_var.set("✓ 已暫存")))
             self.add_activity(f"批次 {bid} 審核進度已暫存至雲端（稍後可隨時回來繼續審核或歸檔）。", level="ok")
 
         self._run_in_background(
             "暫存審核進度至雲端",
             task,
-            on_error=lambda _err: self.root.after(0, lambda: self.archive_prog_bar.configure(value=0)),
+            on_error=lambda _err: self.root.after(0, lambda: (self.archive_prog_bar.configure(value=0), self.archive_pct_var.set("失敗"))),
         )
 
     def _on_archive_batch_on_cloud(self) -> None:
@@ -1246,9 +1523,9 @@ class PhotoOrganizerWorkbench:
             "確認執行雲端歸檔（6 執行緒安全複製）",
             f"即將在 Google Drive 原地歸檔批次「{bid}」：\n\n"
             f"• 複製保留集至 final_library/：{keep_cnt} 筆（依方案 A 資料夾與檔名）\n"
-            f"• 淘汰／重複／待刪：{excl_cnt} 筆（留於原處，不複製進最終相簿庫）\n"
-            f"• 同步產出含關鍵字的完整歸檔總表 archive_log.csv\n\n"
-            "全程在 Google Drive 伺服器端 6 執行緒高速執行：免開 Colab GPU、不佔您家網路流量、絕不刪原檔。\n"
+            f"• 淘汰／重複／待刪：{excl_cnt} 筆（安全留於原處，不複製進最終相簿庫）\n"
+            f"• 同步產出含關鍵字的歸檔總表 archive_log.csv\n\n"
+            "全程在 Google Drive 伺服器端 6 執行緒高速執行：免開 Colab GPU、不佔家裡頻寬、絕不刪原檔。\n"
             "確定開始歸檔嗎？",
         )
         if not ok:
@@ -1256,14 +1533,20 @@ class PhotoOrganizerWorkbench:
 
         def on_prog(done: int, total: int, fname: str) -> None:
             pct = (done / total * 100.0) if total else 100.0
-            self.root.after(0, lambda p=pct: self.archive_prog_bar.configure(value=p))
+            self.root.after(
+                0,
+                lambda p=pct, d=done, t=total: (
+                    self.archive_prog_bar.configure(value=p),
+                    self.archive_pct_var.set(f"{d}/{t} ({p:.0f}%)"),
+                ),
+            )
             if done == 1 or done == total or done % 5 == 0:
                 self.add_activity(f"雲端平行歸檔進度：{done}/{total} ({pct:.0f}%) — {fname}", level="run")
 
         def task() -> None:
             self.add_activity(f"開始雲端安全歸檔 {bid}（共 {keep_cnt} 筆，6 執行緒平行處理）...", level="run")
             res = self.sync_client.archive_batch_on_cloud(bid, review_dir, progress_cb=on_prog, max_workers=6)
-            self.root.after(0, lambda: self.archive_prog_bar.configure(value=100))
+            self.root.after(0, lambda: (self.archive_prog_bar.configure(value=100), self.archive_pct_var.set("✓ 歸檔完成")))
             self.add_activity(
                 f"批次 {bid} 雲端歸檔完成！成功 {res['copied']} 筆、未歸檔 {res['excluded']} 筆、失敗 {res['failed']} 筆。",
                 level="ok" if res["failed"] == 0 else "err",
@@ -1277,8 +1560,7 @@ class PhotoOrganizerWorkbench:
                     f"• 成功歸檔至 final_library/：{res['copied']} 筆\n"
                     f"• 留於原處未歸檔：{res['excluded']} 筆\n"
                     f"• 失敗：{res['failed']} 筆\n\n"
-                    "要現在切換到「③ 完工分批下載回本機（步驟 4）」檢視最終相簿庫嗎？\n"
-                    "（若還有其他批次待整理，可按「否」繼續整理下一批，全部完工再一次下載。）",
+                    "要現在切換到「③ 完工分批下載回本機（步驟 4）」檢視最終相簿庫嗎？",
                 )
                 if go_dl:
                     self.notebook.select(self.tab_download)
@@ -1289,11 +1571,11 @@ class PhotoOrganizerWorkbench:
         self._run_in_background(
             "步驟 3：雲端安全歸檔",
             task,
-            on_error=lambda _err: self.root.after(0, lambda: self.archive_prog_bar.configure(value=0)),
+            on_error=lambda _err: self.root.after(0, lambda: (self.archive_prog_bar.configure(value=0), self.archive_pct_var.set("失敗"))),
         )
 
     # ------------------------------------------------------------------
-    # Tab 3 Handlers (Step 4: Final Library Resumable Batch Download)
+    # Tab 3 Handlers (Step 4)
     # ------------------------------------------------------------------
     def _on_browse_final_dest(self) -> None:
         chosen = filedialog.askdirectory(title="選擇本機最終相簿庫存放資料夾")
@@ -1312,7 +1594,7 @@ class PhotoOrganizerWorkbench:
                 self.final_stats_var.set(f"雲端 final_library/ 共 {count} 個檔案，總容量 {gb:.2f} GB（{len(folders)} 個頂層資料夾）")
                 self.final_folders_list.delete(0, tk.END)
                 for fd in folders:
-                    self.final_folders_list.insert(tk.END, f"📁 {fd}")
+                    self.final_folders_list.insert(tk.END, f"  📁 {fd}")
 
             self.root.after(0, update_ui)
             self.add_activity(f"雲端 final_library/ 查詢完成：共 {count} 筆（{gb:.2f} GB）。", level="ok")

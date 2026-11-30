@@ -113,6 +113,8 @@ class CatalogDB:
                 vehicle_tier3_candidate INTEGER NOT NULL DEFAULT 0,
                 is_family_issue INTEGER NOT NULL DEFAULT 0,
                 family_issue_reason TEXT NOT NULL DEFAULT '',
+                audio_transcript TEXT NOT NULL DEFAULT '',
+                audio_peak_db REAL NOT NULL DEFAULT 0.0,
                 is_kept_media INTEGER NOT NULL DEFAULT 1,
                 event_group_id TEXT NOT NULL DEFAULT '',
                 scene_tag TEXT NOT NULL DEFAULT '',
@@ -169,6 +171,8 @@ class CatalogDB:
             ("subject_tag", "TEXT NOT NULL DEFAULT ''"),
             ("event_theme", "TEXT NOT NULL DEFAULT ''"),
             ("keywords_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("audio_transcript", "TEXT NOT NULL DEFAULT ''"),
+            ("audio_peak_db", "REAL NOT NULL DEFAULT 0.0"),
         )
         for col_name, col_def in migrations:
             if col_name not in existing_cols:

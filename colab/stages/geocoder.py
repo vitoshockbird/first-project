@@ -1,13 +1,18 @@
-"""Free GPS reverse-geocoding helper (OpenStreetMap Nominatim) with persistent Drive cache.
+"""Fast, landmark-first GPS reverse geocoder (OSM Photon + Nominatim fallback) with Drive cache.
 
-Queries ONLY ONCE per rounded coordinate grid (~110m) per event group,
-caches results in Drive `models/geo_cache.json`, and fails gracefully if offline.
+Improvements in v2.2:
+- Uses OSM Photon (`photon.komoot.io/reverse`, ~0.4s) to find nearby major POIs
+  (malls, parks, attractions, museums) instead of returning bare street names.
+- Explicitly rejects road/street names (e.g. 品牌路, 中興路三段) and house numbers.
+- Cleans noisy English promo prefixes (e.g. 'Yes!Life裕隆城' -> '新店裕隆城').
+- Persists grid-rounded (~110m) cache in Drive `models/geo_cache.json`.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import time
 from typing import Callable
 from urllib.parse import urlencode
@@ -17,76 +22,169 @@ from shared.schemas import read_json, write_json_atomic
 
 GeoLookupFn = Callable[[float, float], str]
 
+_ROAD_SUFFIX_RE = re.compile(r"(?:路|街|巷|弄|段|大道|交流道|快速道路|公路|橋|隧道|號|Road|Rd|Street|St|Ave|Lane)\s*$", re.IGNORECASE)
+_BORING_AMENITY_VALUES = frozenset(
+    {"parking", "parking_entrance", "atm", "bank", "toilets", "bench", "waste_basket", "bicycle_parking", "charging_station"}
+)
+_PROMO_PREFIX_RE = re.compile(r"^[A-Za-z0-9!.\-_\s]{2,16}(?=[\u4e00-\u9fff]{2,})")
+
+
+def is_road_or_address_only(name: str) -> bool:
+    cleaned = name.strip()
+    if not cleaned:
+        return True
+    if _ROAD_SUFFIX_RE.search(cleaned):
+        return True
+    if cleaned.isdigit():
+        return True
+    return False
+
+
+def _clean_poi_name(raw_name: str, district: str = "") -> str:
+    name = raw_name.strip()
+    if not name or is_road_or_address_only(name):
+        return ""
+    # Strip English promotional prefix before CJK landmark (e.g. 'Yes!Life裕隆城' -> '裕隆城')
+    stripped = _PROMO_PREFIX_RE.sub("", name).strip()
+    if stripped and len(stripped) >= 2:
+        name = stripped
+
+    short_dist = district[:-1] if district.endswith(("區", "鄉", "鎮", "市")) and len(district) >= 3 else district
+    if short_dist and short_dist not in name and len(name) <= 10:
+        return f"{short_dist}{name}"
+    return name[:18]
+
+
+def _photon_feature_priority(osm_key: str, osm_val: str, name: str) -> int:
+    """Lower number = higher priority landmark; returns 999 to ignore."""
+    if not name or is_road_or_address_only(name):
+        return 999
+    k, v = osm_key.lower(), osm_val.lower()
+    if k in ("highway", "place") and v in ("house", "residential", "tertiary", "secondary", "primary", "footway", "service"):
+        return 999
+    if (k == "shop" and v in ("mall", "department_store")) or (k == "landuse" and v == "retail"):
+        return 1
+    if k == "leisure" and v in ("park", "playground", "nature_reserve", "garden", "water_park"):
+        return 2
+    if k == "tourism" and v in ("attraction", "museum", "zoo", "theme_park", "viewpoint", "aquarium", "gallery"):
+        return 2
+    if "公園" in name or "廣場" in name or "園區" in name or "樂園" in name or "商城" in name or "百貨" in name:
+        return 2
+    if k == "amenity" and v not in _BORING_AMENITY_VALUES:
+        return 4
+    if k == "shop":
+        return 5
+    return 999
+
+
+def _format_photon_response(data: dict) -> tuple[str, str]:
+    """Return (best_landmark_label, fallback_district_label) from Photon GeoJSON."""
+    features = data.get("features") or []
+    best_prio = 999
+    best_name = ""
+    best_district = ""
+    fallback_city = ""
+    fallback_dist = ""
+
+    for feat in features:
+        props = feat.get("properties") or {}
+        dist = str(props.get("district") or props.get("locality") or "").strip()
+        city = str(props.get("city") or props.get("county") or "").strip()
+        if dist and not fallback_dist:
+            fallback_dist = dist
+        if city and not fallback_city:
+            fallback_city = city
+
+        name = str(props.get("name") or "").strip()
+        prio = _photon_feature_priority(str(props.get("osm_key") or ""), str(props.get("osm_value") or ""), name)
+        if prio < best_prio:
+            best_prio = prio
+            best_name = name
+            best_district = dist
+
+    landmark = _clean_poi_name(best_name, best_district or fallback_dist) if best_name else ""
+    short_city = fallback_city[:-1] if fallback_city.endswith(("市", "縣")) and len(fallback_city) >= 3 else fallback_city
+    short_dist = fallback_dist[:-1] if fallback_dist.endswith(("區", "鄉", "鎮", "市")) and len(fallback_dist) >= 3 else fallback_dist
+    district_label = f"{short_city}{short_dist}" if (short_city and short_dist and short_city != short_dist) else (fallback_dist or fallback_city)
+    return landmark, district_label[:16]
+
 
 def _format_nominatim_label(data: dict) -> str:
-    """Turn Nominatim JSON response into a crisp Traditional Chinese landmark/district label."""
+    """Fallback formatter for Nominatim zoom=18 that strictly rejects bare road names."""
     addr = data.get("address") or {}
-    poi = (
-        data.get("name")
-        or addr.get("mall")
-        or addr.get("shopping_mall")
-        or addr.get("park")
-        or addr.get("leisure")
-        or addr.get("tourism")
-        or addr.get("attraction")
-        or addr.get("amenity")
-        or addr.get("shop")
-        or ""
-    ).strip()
+    district = str(addr.get("suburb") or addr.get("city_district") or addr.get("town") or addr.get("district") or "").strip()
+    city = str(addr.get("city") or addr.get("county") or "").strip()
 
-    district = (
-        addr.get("suburb")
-        or addr.get("city_district")
-        or addr.get("town")
-        or addr.get("district")
-        or ""
-    ).strip()
-    city = (addr.get("city") or addr.get("county") or "").strip()
+    for cand in (
+        addr.get("mall"),
+        addr.get("shopping_mall"),
+        addr.get("park"),
+        addr.get("leisure"),
+        addr.get("tourism"),
+        addr.get("attraction"),
+        data.get("name"),
+        addr.get("amenity"),
+    ):
+        if cand:
+            cleaned = _clean_poi_name(str(cand), district)
+            if cleaned:
+                return cleaned
 
-    # Trim generic suffix like "新北市" -> "新北", "新店區" -> "新店" when combining with POI
-    short_district = district[:-1] if district.endswith(("區", "鄉", "鎮", "市")) and len(district) >= 3 else district
     short_city = city[:-1] if city.endswith(("市", "縣")) and len(city) >= 3 else city
-
-    if poi:
-        # Avoid duplicating district if POI already contains it (e.g. "新店裕隆城")
-        if short_district and short_district not in poi and len(poi) <= 10:
-            return f"{short_district}{poi}"
-        return poi[:18]
-    if short_city and short_district and short_city != short_district:
-        return f"{short_city}{short_district}"
-    return (district or city)[:18]
+    short_dist = district[:-1] if district.endswith(("區", "鄉", "鎮", "市")) and len(district) >= 3 else district
+    if short_city and short_dist and short_city != short_dist:
+        return f"{short_city}{short_dist}"
+    return (district or city)[:16]
 
 
-def _nominatim_http_lookup(lat: float, lon: float, timeout: float = 8.0) -> str:
-    params = urlencode(
-        {
-            "format": "jsonv2",
-            "lat": f"{lat:.6f}",
-            "lon": f"{lon:.6f}",
-            "zoom": "17",
-            "addressdetails": "1",
-            "accept-language": "zh-TW,zh;q=0.9,en;q=0.5",
-        }
-    )
-    url = f"https://nominatim.openstreetmap.org/reverse?{params}"
-    req = Request(url, headers={"User-Agent": "FamilyPhotoOrganizerWorkbench/2.1"})
-    with urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-    data = json.loads(raw)
-    return _format_nominatim_label(data)
+def _default_landmark_lookup(lat: float, lon: float, timeout: float = 8.0) -> str:
+    """Fast landmark lookup: Photon POI first (~0.4s), then Nominatim zoom=18 district/POI fallback."""
+    headers = {"User-Agent": "FamilyPhotoOrganizerWorkbench/2.2"}
+    photon_district = ""
+    try:
+        p_url = f"https://photon.komoot.io/reverse?lat={lat:.6f}&lon={lon:.6f}&radius=0.25&limit=15"
+        with urlopen(Request(p_url, headers=headers), timeout=timeout) as resp:
+            pdata = json.loads(resp.read().decode("utf-8", errors="replace"))
+        landmark, photon_district = _format_photon_response(pdata)
+        if landmark:
+            return landmark
+    except Exception:
+        pass
+
+    try:
+        params = urlencode(
+            {
+                "format": "jsonv2",
+                "lat": f"{lat:.6f}",
+                "lon": f"{lon:.6f}",
+                "zoom": "18",
+                "addressdetails": "1",
+                "accept-language": "zh-TW,zh;q=0.9,en;q=0.5",
+            }
+        )
+        n_url = f"https://nominatim.openstreetmap.org/reverse?{params}"
+        with urlopen(Request(n_url, headers=headers), timeout=timeout) as resp:
+            ndata = json.loads(resp.read().decode("utf-8", errors="replace"))
+        nom = _format_nominatim_label(ndata)
+        if nom:
+            return nom
+    except Exception:
+        pass
+
+    return photon_district
 
 
 class CachedReverseGeocoder:
-    """Persistent grid-cached reverse geocoder (~110m precision)."""
+    """Persistent grid-cached reverse geocoder (~110m precision, cache v2)."""
 
     def __init__(
         self,
         cache_path: Path,
         lookup_fn: GeoLookupFn | None = None,
-        min_interval_sec: float = 1.1,
+        min_interval_sec: float = 0.8,
     ) -> None:
         self.cache_path = cache_path
-        self.lookup_fn = lookup_fn or _nominatim_http_lookup
+        self.lookup_fn = lookup_fn or _default_landmark_lookup
         self.min_interval_sec = min_interval_sec
         self._last_call_at: float = 0.0
         self._cache: dict[str, str] = {}
@@ -94,14 +192,18 @@ class CachedReverseGeocoder:
             try:
                 loaded = read_json(self.cache_path)
                 if isinstance(loaded, dict):
-                    self._cache = {str(k): str(v) for k, v in loaded.items()}
+                    # Discard any legacy bare-road entries cached by older v2.1 runs
+                    self._cache = {
+                        str(k): str(v)
+                        for k, v in loaded.items()
+                        if str(v) and not is_road_or_address_only(str(v))
+                    }
             except Exception:
                 self._cache = {}
 
     @staticmethod
     def _grid_key(lat: float, lon: float) -> str:
-        # 3 decimal places ~ 110 meters
-        return f"{lat:.3f},{lon:.3f}"
+        return f"v2:{lat:.3f},{lon:.3f}"
 
     def resolve(self, lat: float, lon: float) -> str:
         key = self._grid_key(lat, lon)
@@ -119,7 +221,7 @@ class CachedReverseGeocoder:
             label = ""
         self._last_call_at = time.monotonic()
 
-        if label:
+        if label and not is_road_or_address_only(label):
             self._cache[key] = label
             try:
                 write_json_atomic(self.cache_path, self._cache)

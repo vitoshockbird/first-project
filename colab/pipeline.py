@@ -14,6 +14,7 @@ import shutil
 import time
 
 from colab.runtime_env import RollingETATracker, detect_runtime_info, get_ephemeral_scratch_dir, release_memory
+from colab.stages.audio_issues import AudioTranscriberFn, run_audio_issues_stage
 from colab.stages.dedupe_quality import run_dedupe_and_quality_stage
 from colab.stages.geocoder import CachedReverseGeocoder, GeoLookupFn
 from colab.stages.preview_planner import run_build_preview_plan_stage
@@ -117,6 +118,7 @@ def run_batch(
     rules: OrganizerRules | None = None,
     vehicle_detector: VehicleDetectorFn | None = None,
     vlm_backend: VLMBackend | None = None,
+    audio_transcriber: AudioTranscriberFn | None = None,
     geo_lookup_fn: GeoLookupFn | None = None,
     enable_reverse_geocode: bool = True,
     allow_cpu_yolo: bool = False,
@@ -285,7 +287,17 @@ def run_batch(
             db.mark_stage_completed(STAGE_RULES_GROUPING)
             flush_progress(STAGE_RULES_GROUPING, len(items), len(items), "done", eta_s4, force_db_sync=True)
 
-            # S5: Multimodal VLM enrichment (single-pass scene + family_issues + Tier-3 vehicle voting)
+            # S4b: Fast MP4 audio scolding/conflict detection (frees Whisper VRAM right before VLM)
+            items = run_audio_issues_stage(
+                items=items,
+                photos_root=photos_root,
+                rules=rules,
+                runtime_info=runtime_info,
+                transcriber_fn=audio_transcriber,
+            )
+            db.upsert_items(items)
+
+            # S5: Multimodal VLM enrichment (flushes every 2 items for smooth progress bar!)
             vlm_ok = STAGE_VLM_ENRICHMENT in db.get_completed_stages()
             if not vlm_ok:
                 eta_s5 = RollingETATracker()
@@ -303,7 +315,7 @@ def run_batch(
                     rules=rules,
                     runtime_info=runtime_info,
                     vlm_backend=vlm_backend,
-                    chunk_size=max(4, chunk_size // 2),
+                    chunk_size=2,
                     on_progress=on_s5,
                 )
                 db.upsert_items(items)

@@ -195,6 +195,8 @@ class MediaItem:
     vehicle_tier3_candidate: bool = False
     is_family_issue: bool = False
     family_issue_reason: str = ""
+    audio_transcript: str = ""
+    audio_peak_db: float = 0.0
     is_kept_media: bool = True
     event_group_id: str = ""
 

@@ -47,8 +47,9 @@ class VehicleProfile:
 class OrganizerRules:
     """All domain rules and tunable thresholds shared between Local UI and Colab."""
 
-    # Section 1: Timezone normalization for UTC MP4 creation_time (default Taiwan UTC+8)
+    # Section 1: Timezone normalization & unified vocabulary
     local_timezone_offset_hours: float = 8.0
+    child_term: str = "小孩"
 
     # Section 2: Burst & quality culling
     burst_seconds: float = 4.0
@@ -98,9 +99,32 @@ class OrganizerRules:
         ]
     )
 
-    # Section 5: Family issues path keywords
+    # Section 5: Family issues path keywords, visual confidence & MP4 audio scolding keywords
     keywords_in_path: list[str] = field(
         default_factory=lambda: ["哭", "摔", "受傷", "跌倒", "撞到", "吵架", "衝突"]
+    )
+    family_issue_min_confidence: float = 0.85
+    enable_audio_issue_detection: bool = True
+    audio_issue_keywords: list[str] = field(
+        default_factory=lambda: [
+            "閉嘴",
+            "滾",
+            "不要吵",
+            "白癡",
+            "笨蛋",
+            "欠打",
+            "打你",
+            "給我過來",
+            "講幾次",
+            "聽不懂",
+            "哭什麼",
+            "別哭",
+            "吵死",
+            "神經病",
+            "煩死",
+            "他媽",
+            "靠北",
+        ]
     )
 
     # Generic folders excluded from meaningful event/vehicle folder name extraction
@@ -148,6 +172,7 @@ class OrganizerRules:
             local_timezone_offset_hours=float(
                 data.get("local_timezone_offset_hours", defaults.local_timezone_offset_hours)
             ),
+            child_term=str(data.get("child_term", defaults.child_term)),
             burst_seconds=float(data.get("burst_seconds", defaults.burst_seconds)),
             hash_diff_threshold=int(data.get("hash_diff_threshold", defaults.hash_diff_threshold)),
             burst_anchor_max_diff=int(data.get("burst_anchor_max_diff", defaults.burst_anchor_max_diff)),
@@ -177,6 +202,15 @@ class OrganizerRules:
                 for v in data.get("bike_garage", [asdict(x) for x in defaults.bike_garage])
             ],
             keywords_in_path=[str(k) for k in data.get("keywords_in_path", defaults.keywords_in_path)],
+            family_issue_min_confidence=float(
+                data.get("family_issue_min_confidence", defaults.family_issue_min_confidence)
+            ),
+            enable_audio_issue_detection=bool(
+                data.get("enable_audio_issue_detection", defaults.enable_audio_issue_detection)
+            ),
+            audio_issue_keywords=[
+                str(k) for k in data.get("audio_issue_keywords", defaults.audio_issue_keywords)
+            ],
             ignore_folder_names=[str(f) for f in data.get("ignore_folder_names", defaults.ignore_folder_names)],
         )
 

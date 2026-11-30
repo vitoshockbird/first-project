@@ -1,5 +1,6 @@
 {
   "local_timezone_offset_hours": 8.0,
+  "child_term": "小孩",
   "burst_seconds": 4.0,
   "hash_diff_threshold": 8,
   "burst_anchor_max_diff": 12,
@@ -60,6 +61,27 @@
     }
   ],
   "keywords_in_path": ["哭", "摔", "受傷", "跌倒", "撞到", "吵架", "衝突"],
+  "family_issue_min_confidence": 0.85,
+  "enable_audio_issue_detection": true,
+  "audio_issue_keywords": [
+    "閉嘴",
+    "滾",
+    "不要吵",
+    "白癡",
+    "笨蛋",
+    "欠打",
+    "打你",
+    "給我過來",
+    "講幾次",
+    "聽不懂",
+    "哭什麼",
+    "別哭",
+    "吵死",
+    "神經病",
+    "煩死",
+    "他媽",
+    "靠北"
+  ],
   "ignore_folder_names": [
     "dcim",
     "camera",

@@ -6,9 +6,18 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from colab.stages.audio_issues import run_audio_issues_stage
+from colab.stages.geocoder import _format_photon_response, is_road_or_address_only
 from colab.stages.scan_metadata import convert_utc_iso_to_local_naive
+from colab.stages.vlm_enrichment import (
+    clean_vlm_text,
+    is_meaningful_place_hint,
+    normalize_memory_phrase,
+    validate_visual_family_issue,
+)
 from local.archiver import build_archive_plan, write_archive_log_csv
 from local.batch_builder import scan_source_folder
+from shared.schemas import RuntimeInfo
 from local.config import LocalConfig
 from local.transfer_tracker import TransferTracker
 from shared.catalog_db import CatalogDB
@@ -196,6 +205,65 @@ class TestCoreWorkbenchRules(unittest.TestCase):
             content = csv_path.read_text(encoding="utf-8-sig")
             self.assertIn("季度生活紀錄", content)
             self.assertIn("2024_Q2_生活紀錄/20240428_公園_1.jpg", content)
+
+    def test_v22_vocabulary_family_issue_guardrails_geocoder_and_audio(self) -> None:
+        # 1. Null/junk filtering & unified vocabulary
+        self.assertEqual(clean_vlm_text("無"), "")
+        self.assertEqual(clean_vlm_text("無。"), "")
+        self.assertFalse(is_meaningful_place_hint("JW"))
+        self.assertFalse(is_meaningful_place_hint("NEW DONUTS!"))
+        self.assertTrue(is_meaningful_place_hint("木育森林"))
+        self.assertEqual(normalize_memory_phrase("無小孩玩玩具", "小孩"), "小孩玩玩具")
+        self.assertEqual(normalize_memory_phrase("JW兒童與大兔子雕像", "小孩"), "小孩與大兔子雕像")
+        self.assertEqual(normalize_memory_phrase("睡著的嬰兒", "小孩"), "小孩睡覺")
+
+        # 2. Strict family_issues anti-false-positive guardrail (blocks stroller sleep!)
+        ok_sleep, reason_sleep = validate_visual_family_issue(
+            True, "嬰兒推車上睡著的嬰兒看起來有點不舒服。", confidence=0.95
+        )
+        self.assertFalse(ok_sleep)
+        self.assertEqual(reason_sleep, "")
+
+        ok_low, _ = validate_visual_family_issue(True, "小孩大哭", confidence=0.70, min_confidence=0.85)
+        self.assertFalse(ok_low)
+
+        ok_real, reason_real = validate_visual_family_issue(True, "小孩大哭", confidence=0.92, min_confidence=0.85)
+        self.assertTrue(ok_real)
+        self.assertEqual(reason_real, "小孩大哭")
+
+        # 3. Photon POI extraction & road rejection
+        self.assertTrue(is_road_or_address_only("新店品牌路"))
+        self.assertTrue(is_road_or_address_only("寶橋路205巷"))
+        photon_sample = {
+            "features": [
+                {"properties": {"osm_key": "amenity", "osm_value": "restaurant", "name": "TOK盡興食光", "district": "新店區"}},
+                {"properties": {"osm_key": "shop", "osm_value": "mall", "name": "Yes!Life裕隆城", "district": "新店區"}},
+            ]
+        }
+        landmark, _dist = _format_photon_response(photon_sample)
+        self.assertEqual(landmark, "新店裕隆城")
+
+        # 4. MP4 audio scolding detection
+        with tempfile.TemporaryDirectory() as tmp:
+            photos_root = Path(tmp)
+            (photos_root / "scold.mp4").write_bytes(b"mp4")
+            (photos_root / "happy.mp4").write_bytes(b"mp4")
+            items = [
+                MediaItem(relative_path="scold.mp4", orig_name="scold.mp4", media_type="video"),
+                MediaItem(relative_path="happy.mp4", orig_name="happy.mp4", media_type="video"),
+            ]
+
+            def fake_whisper(video_path: Path) -> tuple[str, float]:
+                if "scold" in video_path.name:
+                    return "講幾次了不要吵，給我閉嘴！", -8.5
+                return "哇好棒喔我們去溜滑梯", -20.0
+
+            rules = OrganizerRules()
+            run_audio_issues_stage(items, photos_root, rules, RuntimeInfo(), transcriber_fn=fake_whisper)
+            self.assertTrue(items[0].is_family_issue)
+            self.assertIn("audio:語音衝突", items[0].family_issue_reason)
+            self.assertIn("閉嘴", items[0].audio_transcript)
+            self.assertFalse(items[1].is_family_issue)
 
 
 if __name__ == "__main__":

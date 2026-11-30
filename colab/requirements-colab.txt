@@ -7,3 +7,4 @@ transformers>=4.49.0
 accelerate>=1.2.0
 qwen-vl-utils>=0.0.8
 bitsandbytes>=0.45.0
+faster-whisper>=1.1.0
