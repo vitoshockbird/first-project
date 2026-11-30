@@ -60,6 +60,7 @@ class PhotoOrganizerWorkbench:
         self.cloud_batches: dict[str, CloudBatchOverview] = {}
         self.auto_downloaded_batches: set[str] = set()
         self.is_busy = False
+        self.is_polling = False
         self._poll_job_id: str | None = None
 
         # Review workbench state
@@ -458,25 +459,43 @@ class PhotoOrganizerWorkbench:
     def _set_review_status(self, message: str, color: str = "#1f6e3d") -> None:
         self.root.after(0, lambda: (self.review_status_var.set(message), self.review_status_label.configure(foreground=color)))
 
-    def _run_in_background(self, task_name: str, fn, silent: bool = False) -> None:
-        if self.is_busy:
-            if not silent:
-                messagebox.showinfo("執行中", "目前已有背景任務執行中，請稍候完成。")
-            return
-        self.is_busy = True
+    def _run_in_background(
+        self,
+        task_name: str,
+        fn,
+        silent: bool = False,
+        is_poll: bool = False,
+        on_error=None,
+    ) -> bool:
+        if is_poll:
+            if self.is_polling or self.is_busy:
+                return False
+            self.is_polling = True
+        else:
+            if self.is_busy:
+                if not silent:
+                    messagebox.showinfo("執行中", "目前已有操作執行中，請稍候完成。")
+                return False
+            self.is_busy = True
 
         def worker() -> None:
             try:
                 fn()
             except Exception as exc:
                 self.log_async(f"[錯誤] {task_name}: {exc}")
+                if on_error:
+                    on_error(str(exc))
                 if not silent:
                     self.root.after(0, lambda err=str(exc): messagebox.showerror(task_name, err))
             finally:
-                self.is_busy = False
+                if is_poll:
+                    self.is_polling = False
+                else:
+                    self.is_busy = False
                 self.root.after(0, self._refresh_quota_banner)
 
         threading.Thread(target=worker, daemon=True).start()
+        return True
 
     def _check_rclone_on_startup(self) -> None:
         ok, info = self.sync_client.check_rclone_available()
@@ -565,7 +584,7 @@ class PhotoOrganizerWorkbench:
         self._poll_job_id = None
         if not self.auto_poll_var.get():
             return
-        if not self.is_busy:
+        if not self.is_busy and not self.is_polling:
             self._run_poll_once(silent=True)
         self._schedule_auto_poll(initial=False)
 
@@ -593,7 +612,7 @@ class PhotoOrganizerWorkbench:
                     self.log_async(f"[就緒通知] 批次 {b.batch_id} 審核包已下載完成，可按「進入步驟 3」開始審核！")
                     self.root.after(0, self.root.bell)
 
-        self._run_in_background("刷新雲端進度", task, silent=silent)
+        self._run_in_background("刷新雲端進度", task, silent=silent, is_poll=silent)
 
     def _populate_cloud_batches(self, batches: list[CloudBatchOverview]) -> None:
         selected = self.batch_tree.selection()
@@ -1048,10 +1067,12 @@ class PhotoOrganizerWorkbench:
             db.export_overrides_json(overrides_path)
 
         bid = self.active_review_batch_id
-        self._set_review_status("正在將審核修改同步回 Google Drive...", color="#1f4e79")
 
         def task() -> None:
+            self._set_review_status("正在將審核修改同步回 Google Drive...", color="#1f4e79")
+            self.root.after(0, lambda: self.archive_prog_bar.configure(value=35))
             self.sync_client.upload_review_overrides(bid, overrides_path)
+            self.root.after(0, lambda: self.archive_prog_bar.configure(value=100))
             self._set_review_status(
                 f"✓ 已成功儲存並同步 {bid} 的審核修改至雲端！若確認全部滿意，下一步請點「✅ 步驟 3 完成：執行雲端歸檔」。"
             )
@@ -1065,7 +1086,14 @@ class PhotoOrganizerWorkbench:
                 ),
             )
 
-        self._run_in_background("儲存並同步審核修改", task)
+        self._run_in_background(
+            "儲存並同步審核修改",
+            task,
+            on_error=lambda err: (
+                self.root.after(0, lambda: self.archive_prog_bar.configure(value=0)),
+                self._set_review_status(f"✗ 同步失敗：{err}", color="#b00020"),
+            ),
+        )
 
     def _on_archive_batch_on_cloud(self) -> None:
         if not self.active_review_dir or not self.active_review_batch_id:
@@ -1089,8 +1117,6 @@ class PhotoOrganizerWorkbench:
         if not ok:
             return
 
-        self._set_review_status(f"正在執行雲端歸檔（0/{keep_cnt}）...", color="#1f4e79")
-
         def on_prog(done: int, total: int, fname: str) -> None:
             pct = (done / total * 100.0) if total else 100.0
             self.root.after(
@@ -1102,6 +1128,7 @@ class PhotoOrganizerWorkbench:
             )
 
         def task() -> None:
+            self._set_review_status(f"正在執行雲端歸檔（0/{keep_cnt}）...", color="#1f4e79")
             res = self.sync_client.archive_batch_on_cloud(bid, review_dir, progress_cb=on_prog)
             self.root.after(0, lambda: self.archive_prog_bar.configure(value=100))
             self._set_review_status(
@@ -1125,7 +1152,14 @@ class PhotoOrganizerWorkbench:
 
             self.root.after(0, prompt_next)
 
-        self._run_in_background("步驟 3：雲端安全歸檔", task)
+        self._run_in_background(
+            "步驟 3：雲端安全歸檔",
+            task,
+            on_error=lambda err: (
+                self.root.after(0, lambda: self.archive_prog_bar.configure(value=0)),
+                self._set_review_status(f"✗ 雲端歸檔失敗：{err}", color="#b00020"),
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Tab 3 Handlers (Step 4: Final Library Resumable Batch Download)
