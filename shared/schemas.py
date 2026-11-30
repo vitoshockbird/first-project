@@ -188,6 +188,7 @@ class MediaItem:
     is_other_home: bool = False
     is_custom_place: bool = False
     place_name: str = ""
+    geo_place_name: str = ""
     vehicle_name: str = ""
     vehicle_tier: int = 0  # 0=none, 1=folder, 2=neighbor, 3=vlm
     vehicle_cluster_id: str = ""
@@ -197,8 +198,12 @@ class MediaItem:
     is_kept_media: bool = True
     event_group_id: str = ""
 
-    # S5: VLM enrichment
+    # S5: Rich VLM enrichment (extracted once so future searches never need re-running AI)
     scene_tag: str = ""
+    place_hint: str = ""
+    subject_tag: str = ""
+    event_theme: str = ""
+    keywords_json: str = "[]"
     vlm_confidence: float = 0.0
     vlm_status: str = "pending"  # pending | done | skipped | pending_gpu
 

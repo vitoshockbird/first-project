@@ -3,14 +3,17 @@ Family Issues path keyword protection, and Event/Life-Record clustering."""
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime
 import math
 from pathlib import Path
 import re
+from statistics import median
 
 from PIL import Image, ImageOps
 
 from colab.stages.dedupe_quality import _compare_thumb_path
+from colab.stages.geocoder import CachedReverseGeocoder
 from colab.stages.scan_metadata import save_resized_thumb
 from shared.rules_config import GeoPlace, OrganizerRules
 from shared.schemas import MediaItem
@@ -85,6 +88,7 @@ def run_rules_and_grouping_stage(
     photos_root: Path,
     working_dir: Path,
     rules: OrganizerRules,
+    geocoder: CachedReverseGeocoder | None = None,
 ) -> list[MediaItem]:
     """Apply location, home, family_issues path keywords, vehicle Tier 1/2/3-candidate, and event grouping."""
     ignore_set = {f.strip().lower() for f in rules.ignore_folder_names}
@@ -254,5 +258,35 @@ def run_rules_and_grouping_stage(
 
     for it in undated_kept:
         it.event_group_id = "EVT_UNDATED"
+
+    # 6. Auto GPS reverse-geocoding (1 lookup per non-home/non-custom event group, cached!)
+    if geocoder is not None:
+        groups_by_id: dict[str, list[MediaItem]] = defaultdict(list)
+        for it in kept_non_issue:
+            if it.event_group_id and it.event_group_id != "EVT_UNDATED":
+                groups_by_id[it.event_group_id].append(it)
+
+        for _gid, members in sorted(groups_by_id.items()):
+            # Skip groups already matched to home_places or custom_places
+            if any(m.is_custom_place for m in members):
+                continue
+            non_home_gps = [m for m in members if (not m.is_home) and m.lat is not None and m.lon is not None]
+            if not non_home_gps:
+                continue
+            # Only geocode if majority of GPS points in the group are outside home
+            gps_all = [m for m in members if m.lat is not None and m.lon is not None]
+            if len(non_home_gps) < (len(gps_all) / 2.0):
+                continue
+
+            rep_lat = float(median([m.lat for m in non_home_gps if m.lat is not None]))
+            rep_lon = float(median([m.lon for m in non_home_gps if m.lon is not None]))
+            geo_label = geocoder.resolve(rep_lat, rep_lon)
+            if geo_label:
+                for m in members:
+                    if not m.is_home and not m.is_custom_place:
+                        m.geo_place_name = geo_label
+                        if not m.place_name or m.place_name == "其他住家":
+                            m.place_name = geo_label
+                            m.is_other_home = False
 
     return items

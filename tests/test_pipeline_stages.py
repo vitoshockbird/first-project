@@ -113,8 +113,12 @@ class _StubVLMBackend(VLMBackend):
                 "confidence": 0.92,
             }
         return {
-            "scene_tag": "",
-            "indoor_like": False,
+            "scene_tag": "木育森林大熊合照",
+            "place_hint": "木育森林",
+            "subject_tag": "大熊合照",
+            "event_theme": "親子出遊",
+            "keywords": ["木育森林", "大熊", "親子"],
+            "indoor_like": True if "20260820" in name else False,
             "is_family_issue": False,
             "family_issue_reason": "",
             "confidence": 0.85,
@@ -179,11 +183,6 @@ class TestSixStageWorkbenchPipeline(unittest.TestCase):
             # 10. Android trash file -> must be excluded
             (photos_dir / "DCIM" / ".trashed-999-junk.jpg").write_bytes(b"junk")
 
-            manifest = scan_source_folder(photos_dir, batch_id=batch_id)
-            self.assertEqual(manifest.excluded_trash_count, 1)
-            write_json_atomic(incoming_dir / FILE_MANIFEST, manifest.to_dict())
-            write_json_atomic(incoming_dir / FILE_READY_FLAG, {"batch_id": batch_id})
-
             rules = OrganizerRules(
                 custom_places=[GeoPlace(name="台北101", lat=25.03396, lon=121.56447, radius_meters=300.0)]
             )
@@ -195,6 +194,22 @@ class TestSixStageWorkbenchPipeline(unittest.TestCase):
                 return "", 0.0, 0.0
 
             stub_vlm = _StubVLMBackend()
+            geo_calls = {"count": 0}
+
+            def fake_geo(lat: float, lon: float) -> str:
+                geo_calls["count"] += 1
+                if abs(lat - 24.978) < 0.02 and abs(lon - 121.546) < 0.02:
+                    return "新店裕隆城"
+                return ""
+
+            # 11. Non-custom GPS outside home -> auto reverse-geocoded into Scheme-A event folder!
+            p_geo_mall = photos_dir / "DCIM" / "mall_visit.jpg"
+            _save_test_photo(p_geo_mall, pattern=1, exif_dt="2024:04:28 13:59:46", gps=(24.9785, 121.5462))
+
+            manifest = scan_source_folder(photos_dir, batch_id=batch_id)
+            self.assertEqual(manifest.excluded_trash_count, 1)
+            write_json_atomic(incoming_dir / FILE_MANIFEST, manifest.to_dict())
+            write_json_atomic(incoming_dir / FILE_READY_FLAG, {"batch_id": batch_id})
 
             self.assertEqual(discover_ready_batches(drive_root), [batch_id])
             summary = run_batch(
@@ -203,11 +218,13 @@ class TestSixStageWorkbenchPipeline(unittest.TestCase):
                 rules=rules,
                 vehicle_detector=fake_yolo,
                 vlm_backend=stub_vlm,
+                geo_lookup_fn=fake_geo,
             )
 
             self.assertTrue(summary["all_gpu_stages_complete"])
-            self.assertEqual(summary["total_items"], 12)
+            self.assertEqual(summary["total_items"], 13)
             self.assertEqual(stub_vlm.vehicle_calls, 1)
+            self.assertEqual(geo_calls["count"], 1)
 
             work_dir = drive_root / DIR_WORKING / batch_id
             self.assertTrue((work_dir / FILE_CATALOG_DB).exists())
@@ -251,17 +268,31 @@ class TestSixStageWorkbenchPipeline(unittest.TestCase):
             self.assertEqual(items["DCIM/mystery_bike_day1.jpg"].vehicle_name, "MT-07")
             self.assertEqual(items["DCIM/mystery_bike_day1.jpg"].suggested_folder, "歷代愛車/2026_MT-07")
 
-            # Check custom_places event naming & filename time fallback + 其他住家
+            # Check custom_places & auto reverse-geocoded Scheme-A event naming + filename fallback
             self.assertEqual(items["DCIM/taipei101_visit.jpg"].partition, PARTITION_EVENT_PLACE)
-            self.assertEqual(items["DCIM/taipei101_visit.jpg"].suggested_folder, "2026-07-15_台北101")
+            self.assertEqual(items["DCIM/taipei101_visit.jpg"].suggested_folder, "2026/2026-07-15_台北101_親子出遊")
+            self.assertTrue(items["DCIM/taipei101_visit.jpg"].suggested_filename.startswith("20260715_163000_台北101_"))
+            self.assertEqual(items["DCIM/mall_visit.jpg"].partition, PARTITION_EVENT_PLACE)
+            self.assertEqual(items["DCIM/mall_visit.jpg"].suggested_folder, "2024/2024-04-28_新店裕隆城_親子出遊")
+            self.assertEqual(
+                items["DCIM/mall_visit.jpg"].suggested_filename,
+                "20240428_135946_新店裕隆城_木育森林大熊合照_01.jpg",
+            )
             self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].time_source, "filename")
             self.assertTrue(items["DCIM/IMG_20260820_201500.jpg"].is_other_home)
             self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].partition, PARTITION_LIFE_QUARTER)
-            self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].suggested_folder, "2026_Q3_生活紀錄")
+            self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].suggested_folder, "2026/2026_Q3_生活紀錄")
 
             # Batch is now DONE; re-running is cleanly idempotent and doesn't re-invoke VLM
             self.assertEqual(discover_ready_batches(drive_root), [])
-            run_batch(drive_root, batch_id=batch_id, rules=rules, vehicle_detector=fake_yolo, vlm_backend=stub_vlm)
+            run_batch(
+                drive_root,
+                batch_id=batch_id,
+                rules=rules,
+                vehicle_detector=fake_yolo,
+                vlm_backend=stub_vlm,
+                geo_lookup_fn=fake_geo,
+            )
             self.assertEqual(stub_vlm.vehicle_calls, 1)
 
 

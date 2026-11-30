@@ -15,6 +15,7 @@ import time
 
 from colab.runtime_env import RollingETATracker, detect_runtime_info, get_ephemeral_scratch_dir, release_memory
 from colab.stages.dedupe_quality import run_dedupe_and_quality_stage
+from colab.stages.geocoder import CachedReverseGeocoder, GeoLookupFn
 from colab.stages.preview_planner import run_build_preview_plan_stage
 from colab.stages.rules_grouping import run_rules_and_grouping_stage
 from colab.stages.scan_metadata import run_scan_metadata_stage
@@ -116,6 +117,8 @@ def run_batch(
     rules: OrganizerRules | None = None,
     vehicle_detector: VehicleDetectorFn | None = None,
     vlm_backend: VLMBackend | None = None,
+    geo_lookup_fn: GeoLookupFn | None = None,
+    enable_reverse_geocode: bool = True,
     allow_cpu_yolo: bool = False,
     drive_sync_interval_sec: float = 60.0,
 ) -> dict:
@@ -269,10 +272,15 @@ def run_batch(
                     db.mark_stage_completed(STAGE_YOLO_VEHICLES)
                 flush_progress(STAGE_YOLO_VEHICLES, len(items), len(items), "done", eta, force_db_sync=True)
 
-            # S4: Rules, Home/Places, Vehicle Tier 1/2/3-candidates, Family Issues path exemption, Event clustering
+            # S4: Rules, Home/Places, GPS Reverse Geocode, Vehicle Tier 1/2/3, Family Issues, Event clustering
             eta_s4 = RollingETATracker()
-            flush_progress(STAGE_RULES_GROUPING, 0, len(items), "rules", eta_s4)
-            items = run_rules_and_grouping_stage(items, photos_root, working_dir, rules)
+            flush_progress(STAGE_RULES_GROUPING, 0, len(items), "rules+geocode", eta_s4)
+            geocoder = (
+                CachedReverseGeocoder(models_dir / "geo_cache.json", lookup_fn=geo_lookup_fn)
+                if enable_reverse_geocode
+                else None
+            )
+            items = run_rules_and_grouping_stage(items, photos_root, working_dir, rules, geocoder=geocoder)
             db.upsert_items(items)
             db.mark_stage_completed(STAGE_RULES_GROUPING)
             flush_progress(STAGE_RULES_GROUPING, len(items), len(items), "done", eta_s4, force_db_sync=True)

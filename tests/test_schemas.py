@@ -99,12 +99,18 @@ class TestCoreWorkbenchRules(unittest.TestCase):
                 self.assertEqual(eff["a/2.jpg"]["effective_partition"], "family_issues")
                 self.assertEqual(eff["a/2.jpg"]["override_note"], "手動救回")
 
-                # Regression test: move item with folder_override back and rename/merge folder cleanly
+                # Regression test: move item with folder_override back and rename/merge folder + sync filename place
                 db.bulk_set_partition(["a/2.jpg"], "life_quarter", folder_map={"a/2.jpg": "2026_Q4_生活紀錄"})
-                moved = db.rename_effective_folder("life_quarter", "2026_Q4_生活紀錄", "2026_Q4_全家出遊")
+                moved = db.rename_effective_folder(
+                    "life_quarter",
+                    "2026_Q4_生活紀錄",
+                    "2026/2026-11-29_新店裕隆城_親子出遊",
+                    sync_place_in_filenames="新店裕隆城",
+                )
                 self.assertEqual(moved, 1)
                 eff2 = {r["relative_path"]: r for r in db.get_effective_records()}
-                self.assertEqual(eff2["a/2.jpg"]["effective_folder"], "2026_Q4_全家出遊")
+                self.assertEqual(eff2["a/2.jpg"]["effective_folder"], "2026/2026-11-29_新店裕隆城_親子出遊")
+                self.assertIn("新店裕隆城", eff2["a/2.jpg"]["effective_filename"])
 
             # Verify snapshot + re-importing overrides works cleanly
             snap_path = Path(tmp) / "snap.db"

@@ -25,6 +25,9 @@ class ArchivePlanItem:
     cull_score: float
     effective_vehicle: str
     place_name: str
+    place_hint: str
+    subject_tag: str
+    keywords_json: str
     family_issue_reason: str
     override_note: str
 
@@ -67,6 +70,9 @@ def build_archive_plan(effective_records: list[dict[str, Any]]) -> list[ArchiveP
                 cull_score=float(rec.get("cull_score", 0.0)),
                 effective_vehicle=str(rec.get("effective_vehicle", "")),
                 place_name=str(rec.get("place_name", "")),
+                place_hint=str(rec.get("place_hint", "")),
+                subject_tag=str(rec.get("subject_tag") or rec.get("scene_tag") or ""),
+                keywords_json=str(rec.get("keywords_json", "[]")),
                 family_issue_reason=str(rec.get("family_issue_reason", "")),
                 override_note=str(rec.get("override_note", "")),
             )
@@ -89,6 +95,9 @@ def write_archive_log_csv(dest_path: Path, rows: list[dict[str, Any]]) -> None:
         "cull_score",
         "vehicle",
         "place",
+        "place_hint",
+        "subject_tag",
+        "keywords",
         "family_issue_reason",
         "override_note",
         "error",
@@ -112,6 +121,9 @@ def write_archive_log_csv(dest_path: Path, rows: list[dict[str, Any]]) -> None:
                     "cull_score": row.get("cull_score", ""),
                     "vehicle": row.get("vehicle", ""),
                     "place": row.get("place", ""),
+                    "place_hint": row.get("place_hint", ""),
+                    "subject_tag": row.get("subject_tag", ""),
+                    "keywords": row.get("keywords", ""),
                     "family_issue_reason": row.get("family_issue_reason", ""),
                     "override_note": row.get("override_note", ""),
                     "error": row.get("error", ""),

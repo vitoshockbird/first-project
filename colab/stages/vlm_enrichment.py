@@ -119,17 +119,30 @@ class QwenVLBackend(VLMBackend):
     def analyze_media(self, image_path: Path, is_video_sheet: bool) -> dict[str, Any]:
         kind = "這是一段家庭影片抽樣拼成的 2x2 畫面" if is_video_sheet else "這是一張家庭相簿照片"
         prompt = (
-            f"{kind}。請以繁體中文簡潔分析，並嚴格只輸出 JSON："
-            '{"scene_tag": "2到6字場景標籤例如客廳玩耍/餐廳用餐/公園散步/騎車出遊", '
+            f"{kind}。請以繁體中文擷取方便日後回憶與搜尋的具體資訊，並嚴格只輸出 JSON："
+            '{"place_hint": "畫面中可見的招牌/店家/具體場所名稱(如木育森林、誠品餐廳、公園)，無則空字串", '
+            '"subject_tag": "2到8字具體畫面記憶點(如大熊合照、嚕嚕米推車、室內溜滑梯、吃兒童餐、停車場重機)，不要只寫購物中心或照片", '
+            '"event_theme": "2到4字大活動主題(如親子出遊、餐廳聚餐、騎車跑山、居家日常)", '
+            '"keywords": ["3到5個方便搜尋的繁體中文關鍵字"], '
             '"indoor_like": true或false, '
             '"is_family_issue": true或false（僅在出現明顯摔碎物品、小孩大哭或明顯受傷衝突時為true）, '
             '"family_issue_reason": "若is_family_issue為true寫簡短原因否則空字串", '
             '"confidence": 0.0到1.0}'
         )
-        raw = self._generate([image_path], prompt)
+        raw = self._generate([image_path], prompt, max_new_tokens=220)
         parsed = self._extract_json(raw)
+        place_hint = str(parsed.get("place_hint", "")).strip()[:16]
+        subject_tag = str(parsed.get("subject_tag", parsed.get("scene_tag", ""))).strip()[:20]
+        event_theme = str(parsed.get("event_theme", "")).strip()[:12]
+        kws_raw = parsed.get("keywords", [])
+        keywords = [str(k).strip()[:16] for k in kws_raw if str(k).strip()][:8] if isinstance(kws_raw, list) else []
+        scene_tag = subject_tag or place_hint or str(parsed.get("scene_tag", "")).strip()[:20]
         return {
-            "scene_tag": str(parsed.get("scene_tag", "")).strip()[:20],
+            "scene_tag": scene_tag,
+            "place_hint": place_hint,
+            "subject_tag": subject_tag,
+            "event_theme": event_theme,
+            "keywords": keywords,
             "indoor_like": bool(parsed.get("indoor_like", False)),
             "is_family_issue": bool(parsed.get("is_family_issue", False)),
             "family_issue_reason": str(parsed.get("family_issue_reason", "")).strip()[:30],
@@ -207,8 +220,16 @@ def run_vlm_enrichment_stage(
             continue
 
         result = vlm_backend.analyze_media(img_path, is_video_sheet=is_sheet)
-        if result.get("scene_tag"):
-            item.scene_tag = str(result["scene_tag"])
+        if result.get("place_hint"):
+            item.place_hint = str(result["place_hint"])
+        if result.get("subject_tag"):
+            item.subject_tag = str(result["subject_tag"])
+        if result.get("event_theme"):
+            item.event_theme = str(result["event_theme"])
+        if result.get("keywords"):
+            item.keywords_json = json.dumps(list(result["keywords"]), ensure_ascii=False)
+        if result.get("scene_tag") or item.subject_tag:
+            item.scene_tag = str(result.get("scene_tag") or item.subject_tag)
         if item.lat is None and result.get("indoor_like") is not None:
             item.indoor_like = bool(result["indoor_like"])
             if rules.enable_other_home_inference and item.indoor_like and not item.place_name:

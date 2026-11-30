@@ -106,6 +106,7 @@ class CatalogDB:
                 is_other_home INTEGER NOT NULL DEFAULT 0,
                 is_custom_place INTEGER NOT NULL DEFAULT 0,
                 place_name TEXT NOT NULL DEFAULT '',
+                geo_place_name TEXT NOT NULL DEFAULT '',
                 vehicle_name TEXT NOT NULL DEFAULT '',
                 vehicle_tier INTEGER NOT NULL DEFAULT 0,
                 vehicle_cluster_id TEXT NOT NULL DEFAULT '',
@@ -115,6 +116,10 @@ class CatalogDB:
                 is_kept_media INTEGER NOT NULL DEFAULT 1,
                 event_group_id TEXT NOT NULL DEFAULT '',
                 scene_tag TEXT NOT NULL DEFAULT '',
+                place_hint TEXT NOT NULL DEFAULT '',
+                subject_tag TEXT NOT NULL DEFAULT '',
+                event_theme TEXT NOT NULL DEFAULT '',
+                keywords_json TEXT NOT NULL DEFAULT '[]',
                 vlm_confidence REAL NOT NULL DEFAULT 0.0,
                 vlm_status TEXT NOT NULL DEFAULT 'pending',
                 partition TEXT NOT NULL DEFAULT '',
@@ -151,7 +156,23 @@ class CatalogDB:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_media_partition ON media_items(partition)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_media_folder ON media_items(suggested_folder)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_media_taken ON media_items(taken_at)")
+        self._migrate_columns(cur)
         self.conn.commit()
+
+    @staticmethod
+    def _migrate_columns(cur: sqlite3.Cursor) -> None:
+        """Auto-add newer v2.1 columns when opening an older catalog.db seamlessly."""
+        existing_cols = {row[1] for row in cur.execute("PRAGMA table_info(media_items)").fetchall()}
+        migrations = (
+            ("geo_place_name", "TEXT NOT NULL DEFAULT ''"),
+            ("place_hint", "TEXT NOT NULL DEFAULT ''"),
+            ("subject_tag", "TEXT NOT NULL DEFAULT ''"),
+            ("event_theme", "TEXT NOT NULL DEFAULT ''"),
+            ("keywords_json", "TEXT NOT NULL DEFAULT '[]'"),
+        )
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                cur.execute(f"ALTER TABLE media_items ADD COLUMN {col_name} {col_def}")
 
     # ------------------------------------------------------------------
     # Meta & Stage Checkpointing
@@ -304,14 +325,24 @@ class CatalogDB:
         )
         self.conn.commit()
 
-    def rename_effective_folder(self, partition: str, current_folder: str, new_folder: str) -> int:
+    def rename_effective_folder(
+        self,
+        partition: str,
+        current_folder: str,
+        new_folder: str,
+        sync_place_in_filenames: str = "",
+    ) -> int:
         """Rename (or merge) every item currently displayed under (partition, current_folder) to new_folder.
 
         Updates both `group_renames` and per-item `review_overrides.folder_override` so items
         that were previously moved via one-click partition assignment are never left behind.
+        Optionally rewrites the place token inside each item's filename_override to match `sync_place_in_filenames`.
         """
         new_folder = new_folder.strip()
-        if not new_folder or new_folder == current_folder:
+        place_tag = sync_place_in_filenames.strip()
+        if not new_folder:
+            return 0
+        if new_folder == current_folder and not place_tag:
             return 0
         now = utc_now_iso()
         records = self.get_effective_records()
@@ -323,22 +354,62 @@ class CatalogDB:
         if not affected_items:
             return 0
 
-        # Update per-item overrides for any item that already has a folder_override or partition_override,
-        # and update group_renames for items still using suggested_folder.
-        for rec in affected_items:
+        for idx, rec in enumerate(affected_items, start=1):
             rel = rec["relative_path"]
             ov = self.get_override(rel)
-            if ov and (ov.folder_override or ov.partition_override):
-                ov.folder_override = new_folder
+            if new_folder != current_folder:
+                if ov and (ov.folder_override or ov.partition_override):
+                    ov.folder_override = new_folder
+                    ov.updated_at = now
+                    self.set_override(ov)
+                else:
+                    orig = rec["suggested_folder"]
+                    if orig:
+                        self.set_group_rename(orig, new_folder)
+                    else:
+                        ov = ov or ReviewOverride(relative_path=rel)
+                        ov.folder_override = new_folder
+                        ov.updated_at = now
+                        self.set_override(ov)
+
+            if place_tag:
+                ov = self.get_override(rel) or ReviewOverride(relative_path=rel)
+                ov.filename_override = self._rewrite_scheme_a_filename(rec, place_tag, idx)
                 ov.updated_at = now
                 self.set_override(ov)
-            else:
-                orig = rec["suggested_folder"]
-                if orig:
-                    self.set_group_rename(orig, new_folder)
-                else:
-                    self.set_override(ReviewOverride(relative_path=rel, folder_override=new_folder, updated_at=now))
         return len(affected_items)
+
+    @staticmethod
+    def _rewrite_scheme_a_filename(rec: dict[str, Any], place_tag: str, seq: int) -> str:
+        """Rebuild Scheme-A filename `{YYYYMMDD}_{HHMMSS}_{place}_{subject}_{seq:02d}{ext}`."""
+        import re
+
+        def _clean(s: str) -> str:
+            c = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", s.strip())
+            c = re.sub(r"\s+", "_", c).strip("._ ")
+            return c[:40]
+
+        ext = Path(rec.get("orig_name") or rec.get("effective_filename") or "photo.jpg").suffix.lower() or ".jpg"
+        ts = str(rec.get("taken_at") or "")
+        if len(ts) >= 19:
+            ymd = ts[:10].replace("-", "")
+            hms = ts[11:19].replace(":", "")
+        elif len(ts) >= 10:
+            ymd = ts[:10].replace("-", "")
+            hms = "000000"
+        else:
+            ymd, hms = "undated", "000000"
+
+        subject = _clean(
+            rec.get("subject_tag")
+            or rec.get("place_hint")
+            or rec.get("scene_tag")
+            or "紀錄"
+        )
+        safe_place = _clean(place_tag) or "地點"
+        if subject == safe_place:
+            return f"{ymd}_{hms}_{safe_place}_{seq:02d}{ext}"
+        return f"{ymd}_{hms}_{safe_place}_{subject}_{seq:02d}{ext}"
 
     def list_group_renames(self) -> dict[str, str]:
         rows = self.conn.execute("SELECT original_folder, new_folder FROM group_renames").fetchall()
