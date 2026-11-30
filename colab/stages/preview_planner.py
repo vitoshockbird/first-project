@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 import re
 
+from colab.stages.geocoder import is_specific_landmark_name
 from colab.stages.vlm_enrichment import clean_vlm_text, is_meaningful_place_hint, normalize_memory_phrase
 from shared.constants import (
     FILE_DONE_FLAG,
@@ -122,10 +123,10 @@ def _memory_subject_label(item: MediaItem, place_label: str, child_term: str) ->
 
 
 def _effective_item_place(item: MediaItem, group_place: str) -> str:
-    """Keep unified event place, but reflect outdoor park sub-locations clearly in the filename."""
-    if item.place_hint == "公園" or (
-        "公園" in (item.place_hint or "") and "公園" not in group_place
-    ):
+    """Keep concrete park/landmark names intact; only tag '公園' when stepping out of a non-park mall/venue."""
+    if "公園" in (group_place or ""):
+        return group_place
+    if item.place_hint and "公園" in item.place_hint:
         hint_clean = sanitize_segment(item.place_hint, fallback="公園")
         return hint_clean if hint_clean != "公園" else "公園"
     return group_place
@@ -194,9 +195,20 @@ def run_build_preview_plan_stage(
         geo_hits = [m.geo_place_name for m in members if m.geo_place_name and not m.is_home]
         if geo_hits:
             top_place = sanitize_segment(Counter(geo_hits).most_common(1)[0][0], fallback="出遊")
-            suffix = f"_{top_theme}" if (top_theme and top_theme not in top_place) else ""
-            event_folder_map[gid] = (f"{year_prefix}/{date_prefix}_{top_place}{suffix}", top_place)
-            continue
+            is_major_dest = any(
+                tok in top_place
+                for tok in ("百貨", "高島屋", "裕隆城", "商城", "地質公園", "樂園", "動物園", "博物館", "美術館", "國家公園", "101")
+            )
+            # Avoid cluttering 景點/事件 with 1-photo passing-by roadside stops or 1-2 photo district-only stops
+            should_promote = (
+                (len(members) >= 2 and is_specific_landmark_name(top_place))
+                or (len(members) == 1 and is_major_dest)
+                or (len(members) >= 3)
+            )
+            if should_promote:
+                suffix = f"_{top_theme}" if (top_theme and top_theme not in top_place) else ""
+                event_folder_map[gid] = (f"{year_prefix}/{date_prefix}_{top_place}{suffix}", top_place)
+                continue
 
         if len(members) >= rules.min_group_size_for_folder_label:
             folder_votes = [

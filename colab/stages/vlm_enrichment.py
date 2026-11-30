@@ -25,6 +25,17 @@ _EXCLUDE_VEHICLE_LABELS = {"非自家車", "車展", "無", "none", "unknown", "
 _NULL_TOKENS = {"無", "無。", "沒有", "未知", "不明", "不詳", "none", "null", "n/a", "na", "-", "—", "無明顯招牌"}
 _VALID_VISUAL_FAMILY_REASONS = ("小孩大哭", "明顯受傷", "物品摔碎", "激烈衝突")
 _SLEEP_FALSE_POSITIVE_HINTS = ("睡覺", "睡著", "午睡", "小睡", "休息", "推車", "閉眼", "看起來", "不舒服", "發呆")
+_DISTRESS_EVIDENCE_WORDS = (
+    "大哭", "哭泣", "流淚", "眼淚", "淚水", "崩潰", "尖叫",
+    "流血", "血跡", "傷口", "擦傷", "紅腫", "包紮", "瘀青", "OK繃", "摔傷", "跌倒受傷",
+    "摔碎", "碎片", "破掉", "砸毀", "摔壞", "打翻碎",
+    "爭吵", "吵架", "推擠", "拉扯", "怒吼", "生氣罵", "打架",
+)
+_CALM_REJECTION_WORDS = (
+    "沒有明顯", "無明顯", "沒看到", "看不清", "並未", "並非", "沒有受傷", "沒有哭",
+    "沒有大哭", "正常玩耍", "微笑", "開心", "笑著", "平靜", "睡覺", "午睡", "發呆",
+)
+_CALM_SUBJECT_HINTS = ("玩耍", "玩玩具", "雕像前", "滑梯", "喝飲料", "睡覺", "微笑", "整理玩具", "看書")
 _GENERIC_PLACE_HINTS = {"購物中心", "商場", "賣場", "室內", "戶外", "室外", "街道", "馬路", "房間", "家裡", "家中"}
 _DINING_TOKENS = ("餐廳", "用餐", "聚餐", "食堂", "美食街", "飯廳")
 _FOOD_EVIDENCE_WORDS = (
@@ -69,6 +80,21 @@ def normalize_memory_phrase(text: str, child_term: str = "小孩") -> str:
     # Strip noisy English/exclamation tokens accidentally prepended (e.g. 'JW兒童', 'NEW_DONUTS!')
     s = re.sub(r"^[A-Za-z0-9!_.\-\s]{1,14}(?=[\u4e00-\u9fff])", "", s).strip()
 
+    # Protect compound nouns BEFORE normalizing child synonyms so 嬰兒車 never becomes 小孩車
+    pre_replacements = [
+        ("嬰兒推車", "推車"),
+        ("寶寶推車", "推車"),
+        ("兒童推車", "推車"),
+        ("嬰兒車", "推車"),
+        ("兒童車", "推車"),
+        ("小孩車", "推車"),
+        ("兒童餐椅", "餐椅"),
+        ("兒童遊戲區", "__KIDS_ZONE__"),
+        ("兒童樂園", "__KIDS_PARK__"),
+    ]
+    for old, new in pre_replacements:
+        s = s.replace(old, new)
+
     replacements = [
         ("睡著的嬰兒", f"{child_term}睡覺"),
         ("睡著的寶寶", f"{child_term}睡覺"),
@@ -87,6 +113,7 @@ def normalize_memory_phrase(text: str, child_term: str = "小孩") -> str:
     ]
     for old, new in replacements:
         s = s.replace(old, new)
+    s = s.replace("__KIDS_ZONE__", "兒童遊戲區").replace("__KIDS_PARK__", "兒童樂園")
     # Collapse accidental doubled child_term (e.g. 小孩小孩 -> 小孩)
     s = s.replace(f"{child_term}{child_term}", child_term)
     return s.strip("_ ")[:22]
@@ -119,6 +146,40 @@ def validate_visual_family_issue(
     if "吵架" in reason or "衝突" in reason or "推擠" in reason:
         return True, "激烈衝突"
     return False, ""
+
+
+def validate_verified_family_issue(
+    confirmed: bool,
+    reason_raw: str,
+    evidence_raw: str,
+    issue_confidence: float,
+    subject_tag: str = "",
+    min_confidence: float = 0.90,
+) -> tuple[bool, str]:
+    """Strict 2nd-stage visual gate: require explicit distress evidence and reject calm-scene contradictions."""
+    if not confirmed or issue_confidence < min_confidence:
+        return False, ""
+    ok, canonical = validate_visual_family_issue(
+        True, reason_raw, confidence=issue_confidence, min_confidence=min_confidence
+    )
+    if not ok:
+        return False, ""
+
+    evidence = clean_vlm_text(evidence_raw, max_len=120)
+    if not evidence:
+        return False, ""
+    if any(fp in evidence for fp in _CALM_REJECTION_WORDS):
+        return False, ""
+    if any(fp in evidence for fp in _SLEEP_FALSE_POSITIVE_HINTS):
+        return False, ""
+    has_distress = any(w in evidence for w in _DISTRESS_EVIDENCE_WORDS)
+    if not has_distress:
+        return False, ""
+
+    # If pass-1 caption itself described a calm/happy scene, require near-certainty (>= 0.94)
+    if any(calm in (subject_tag or "") for calm in _CALM_SUBJECT_HINTS) and issue_confidence < 0.94:
+        return False, ""
+    return True, canonical
 
 
 def _has_dining_token(text: str) -> bool:
@@ -295,6 +356,16 @@ class VLMBackend(ABC):
         del image_paths, gps_hint
         return ""
 
+    def verify_family_issue(self, image_path: Path, suspected_reason: str, subject_tag: str) -> dict[str, Any]:
+        """Optional 2nd-opinion visual check for Pass-1 family_issues candidates."""
+        del image_path, subject_tag
+        return {
+            "confirmed": True,
+            "reason": suspected_reason,
+            "evidence": suspected_reason,
+            "issue_confidence": 0.95,
+        }
+
 
 class QwenVLBackend(VLMBackend):
     """Auto-selected Qwen2.5-VL (7B BF16 on L4/A100, 3B FP16 on T4), cached on Colab local SSD."""
@@ -426,6 +497,27 @@ class QwenVLBackend(VLMBackend):
             "is_family_issue": bool(parsed.get("is_family_issue", False)),
             "family_issue_reason": clean_vlm_text(parsed.get("family_issue_reason", ""), max_len=30),
             "confidence": float(parsed.get("confidence", 0.7)),
+        }
+
+    def verify_family_issue(self, image_path: Path, suspected_reason: str, subject_tag: str) -> dict[str, Any]:
+        """Dedicated 2nd-opinion adversarial check to crush 3B false positives on happy/calm photos."""
+        prompt = (
+            f"你是一位極度嚴格的家庭相簿複核員。初審懷疑這張照片屬於「{suspected_reason}」（初審場景：{subject_tag or '一般畫面'}）。\n"
+            "請先客觀觀察照片裡人物的表情、距離、身體狀態與周圍物品，寫出具體可見證據（evidence），再嚴格判斷是否『真的』發生嚴重家庭問題：\n"
+            "- 若人物其實在正常玩耍、微笑、站立看雕像/拍照、喝水吃東西、坐推車、睡覺、或人物太遠臉部看不清表情 -> confirmed 必須為 false！\n"
+            "- 只有『近距離且非常清楚看到』小孩張嘴大哭流淚、明顯外傷流血/紅腫包紮、物品摔碎散落、或大人激烈爭吵推擠 -> confirmed 才可為 true！\n"
+            '嚴格只輸出 JSON：{"evidence": "簡短客觀描述實際看到的人物表情與畫面", '
+            '"confirmed": true或false, '
+            '"reason": "若confirmed為true只能從 小孩大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突 四選一，否則填\\"\\"", '
+            '"issue_confidence": 0.0到1.0}'
+        )
+        raw = self._generate([image_path], prompt, max_new_tokens=160)
+        parsed = self._extract_json(raw)
+        return {
+            "confirmed": bool(parsed.get("confirmed", False)),
+            "reason": clean_vlm_text(parsed.get("reason", ""), max_len=30),
+            "evidence": clean_vlm_text(parsed.get("evidence", ""), max_len=120),
+            "issue_confidence": float(parsed.get("issue_confidence", 0.0)),
         }
 
     def identify_group_landmark(self, image_paths: list[Path], gps_hint: str) -> str:
@@ -581,12 +673,23 @@ def run_vlm_enrichment_stage(
             min_confidence=rules.family_issue_min_confidence,
         )
         if valid_issue:
-            item.is_family_issue = True
-            tag = f"vlm:{canonical_reason}"
-            if tag not in item.family_issue_reason:
-                item.family_issue_reason = (
-                    f"{item.family_issue_reason};{tag}" if item.family_issue_reason else tag
-                )
+            # Stage 2 dedicated confirmation: runs ONLY on the rare ~1-5% flagged photos (~1.5s each)
+            verify_res = vlm_backend.verify_family_issue(img_path, canonical_reason, item.subject_tag)
+            ok_v2, verified_reason = validate_verified_family_issue(
+                bool(verify_res.get("confirmed", False)),
+                str(verify_res.get("reason", canonical_reason)),
+                str(verify_res.get("evidence", "")),
+                issue_confidence=float(verify_res.get("issue_confidence", 0.0)),
+                subject_tag=item.subject_tag,
+                min_confidence=max(0.90, rules.family_issue_min_confidence),
+            )
+            if ok_v2:
+                item.is_family_issue = True
+                tag = f"vlm:{verified_reason}"
+                if tag not in item.family_issue_reason:
+                    item.family_issue_reason = (
+                        f"{item.family_issue_reason};{tag}" if item.family_issue_reason else tag
+                    )
 
         item.vlm_confidence = conf
         item.vlm_status = "done"

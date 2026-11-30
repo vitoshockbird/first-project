@@ -382,6 +382,138 @@ class TestCoreWorkbenchRules(unittest.TestCase):
         ]
         self.assertEqual(_select_group_event_theme(themed_members, "小孩"), "親子遊玩")
 
+    def test_v24_spatial_split_home_isolation_photon_poi_and_v2_family_verify(self) -> None:
+        from colab.stages.geocoder import CachedReverseGeocoder, _format_photon_response, is_specific_landmark_name
+        from colab.stages.preview_planner import _effective_item_place, run_build_preview_plan_stage
+        from colab.stages.rules_grouping import run_rules_and_grouping_stage
+        from colab.stages.vlm_enrichment import normalize_memory_phrase, validate_verified_family_issue
+        from shared.rules_config import GeoPlace, OrganizerRules
+        from shared.schemas import MediaItem
+
+        # 1. Compound noun protection: 嬰兒車/兒童車 -> 推車 (never 小孩車!)
+        self.assertEqual(normalize_memory_phrase("小孩推嬰兒車", "小孩"), "小孩推推車")
+        self.assertEqual(normalize_memory_phrase("小孩坐在兒童車上", "小孩"), "小孩坐在推車上")
+        self.assertEqual(normalize_memory_phrase("室內兒童遊戲區", "小孩"), "室內兒童遊戲區")
+
+        # 2. 2-stage family_issues verification rejects calm/statue/smiling false positives
+        ok_fp1, _ = validate_verified_family_issue(
+            True,
+            "小孩大哭",
+            "媽媽微笑看著小孩，小孩坐在石牆上正常玩耍",
+            issue_confidence=0.95,
+            subject_tag="小孩在公園玩耍",
+        )
+        self.assertFalse(ok_fp1)
+
+        ok_fp2, _ = validate_verified_family_issue(
+            True,
+            "明顯受傷",
+            "小孩站在大型雞雕像前，沒有明顯外傷",
+            issue_confidence=0.92,
+            subject_tag="小孩在大型雞雕像前",
+        )
+        self.assertFalse(ok_fp2)
+
+        ok_true, r_true = validate_verified_family_issue(
+            True,
+            "小孩大哭",
+            "近距離清楚看到小孩張嘴大哭流淚，臉上滿是淚水",
+            issue_confidence=0.96,
+            subject_tag="小孩哭泣",
+        )
+        self.assertTrue(ok_true)
+        self.assertEqual(r_true, "小孩大哭")
+
+        # 3. Photon distance-weighted POI picks 致遠公園 (34m) & 大葉高島屋 (36m) cleanly
+        park_geojson = {
+            "features": [
+                {
+                    "geometry": {"coordinates": [121.5150, 25.1116]},
+                    "properties": {"osm_key": "leisure", "osm_value": "park", "name": "致遠公園", "district": "北投區"},
+                },
+                {
+                    "geometry": {"coordinates": [121.5156, 25.1114]},
+                    "properties": {"osm_key": "amenity", "osm_value": "restaurant", "name": "立新豆漿", "district": "北投區"},
+                },
+            ]
+        }
+        lm, _ = _format_photon_response(park_geojson, query_lat=25.111383, query_lon=121.514964)
+        self.assertEqual(lm, "北投致遠公園")
+        self.assertTrue(is_specific_landmark_name("北投致遠公園"))
+        self.assertFalse(is_specific_landmark_name("臺北北投"))
+
+        # 4. _effective_item_place keeps concrete park name intact instead of downgrading to bare '公園'
+        park_item = MediaItem(relative_path="p.jpg", orig_name="p.jpg", place_hint="公園")
+        self.assertEqual(_effective_item_place(park_item, "北投致遠公園"), "北投致遠公園")
+        self.assertEqual(_effective_item_place(park_item, "新店裕隆城"), "公園")
+
+        # 5. Same-day spatial split (>= 420m) & home isolation: Park -> Home -> Takashimaya
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rules = OrganizerRules(
+                home_places=[GeoPlace(name="住家_1", lat=25.113956, lon=121.528233, radius_meters=250.0)],
+            )
+            items = [
+                MediaItem(
+                    relative_path="park1.jpg",
+                    orig_name="park1.jpg",
+                    taken_at="2022-11-19T10:33:26",
+                    lat=25.111383,
+                    lon=121.514964,
+                    is_best_in_burst=1,
+                    place_hint="公園",
+                    subject_tag="小孩盪鞦韆",
+                    event_theme="公園玩耍",
+                ),
+                MediaItem(
+                    relative_path="park2.jpg",
+                    orig_name="park2.jpg",
+                    taken_at="2022-11-19T10:35:00",
+                    lat=25.111378,
+                    lon=121.515044,
+                    is_best_in_burst=1,
+                    place_hint="公園",
+                    subject_tag="小孩盪鞦韆",
+                    event_theme="公園玩耍",
+                ),
+                MediaItem(
+                    relative_path="home.jpg",
+                    orig_name="home.jpg",
+                    taken_at="2022-11-19T12:33:28",
+                    lat=25.113956,
+                    lon=121.528233,
+                    is_best_in_burst=1,
+                    subject_tag="小孩玩玩具",
+                ),
+                MediaItem(
+                    relative_path="mall.jpg",
+                    orig_name="mall.jpg",
+                    taken_at="2022-11-19T16:52:38",
+                    lat=25.111997,
+                    lon=121.531931,
+                    is_best_in_burst=1,
+                    place_hint="兒童遊戲區",
+                    subject_tag="小孩在玩具廚房",
+                    event_theme="親子遊玩",
+                ),
+            ]
+
+            def fake_lookup(lat: float, lon: float) -> str:
+                if lon < 121.52:
+                    return "北投致遠公園"
+                return "士林大葉高島屋"
+
+            geo = CachedReverseGeocoder(root / "geo.json", lookup_fn=fake_lookup, min_interval_sec=0.0)
+            run_rules_and_grouping_stage(items, root, root, rules, geocoder=geo)
+            run_build_preview_plan_stage("b24", items, root, rules)
+
+            self.assertEqual(items[0].suggested_folder, "2022/2022-11-19_北投致遠公園_公園玩耍")
+            self.assertIn("北投致遠公園", items[0].suggested_filename)
+            self.assertEqual(items[2].suggested_folder, "2022/2022_Q4_生活紀錄")
+            self.assertIn("住家_1", items[2].suggested_filename)
+            self.assertEqual(items[3].suggested_folder, "2022/2022-11-19_士林大葉高島屋_親子遊玩")
+            self.assertIn("士林大葉高島屋", items[3].suggested_filename)
+
 
 if __name__ == "__main__":
     unittest.main()

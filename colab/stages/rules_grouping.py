@@ -227,7 +227,8 @@ def run_rules_and_grouping_stage(
         else:
             item.is_kept_media = bool(item.is_best_in_burst == 1 and not item.is_bad_quality)
 
-    # 5. Event / life-record clustering on non-family_issue kept_media
+    # 5. Event / life-record clustering on non-family_issue, non-home kept_media
+    # Home photos stay in life_quarter and act as natural trip boundaries between morning/afternoon outings.
     kept_non_issue = [it for it in items if it.is_kept_media and not it.is_family_issue]
     dated_kept: list[tuple[datetime, MediaItem]] = []
     undated_kept: list[MediaItem] = []
@@ -240,24 +241,48 @@ def run_rules_and_grouping_stage(
 
     dated_kept.sort(key=lambda pair: (pair[0], pair[1].relative_path))
     gap_secs = rules.gap_hours_new_trip * 3600.0
+    spatial_split_meters = 420.0
     ev_seq = 0
     current_ev_id = ""
     prev_dt: datetime | None = None
+    prev_gps: tuple[float, float] | None = None
+    saw_home_since_last_outing = False
 
     for dt, it in dated_kept:
-        if prev_dt is None:
-            ev_seq += 1
-            current_ev_id = f"EVT_{dt.strftime('%Y%m%d')}_{ev_seq:03d}"
+        if it.is_home:
+            # Home shots belong in 家庭生活紀錄, never merged into an outside event folder
+            it.event_group_id = ""
+            saw_home_since_last_outing = True
+            prev_dt = dt
+            continue
+
+        cur_gps = (it.lat, it.lon) if (it.lat is not None and it.lon is not None) else None
+        need_new_group = False
+        if not current_ev_id or prev_dt is None:
+            need_new_group = True
+        elif saw_home_since_last_outing:
+            need_new_group = True
         else:
             same_day = dt.date() == prev_dt.date()
             if not same_day and (dt - prev_dt).total_seconds() > gap_secs:
-                ev_seq += 1
-                current_ev_id = f"EVT_{dt.strftime('%Y%m%d')}_{ev_seq:03d}"
+                need_new_group = True
+            elif same_day and cur_gps is not None and prev_gps is not None:
+                if haversine_meters(prev_gps[0], prev_gps[1], cur_gps[0], cur_gps[1]) >= spatial_split_meters:
+                    need_new_group = True
+
+        if need_new_group:
+            ev_seq += 1
+            current_ev_id = f"EVT_{dt.strftime('%Y%m%d')}_{ev_seq:03d}"
+            saw_home_since_last_outing = False
+
         it.event_group_id = current_ev_id
         prev_dt = dt
+        if cur_gps is not None:
+            prev_gps = cur_gps
 
     for it in undated_kept:
-        it.event_group_id = "EVT_UNDATED"
+        if not it.is_home:
+            it.event_group_id = "EVT_UNDATED"
 
     # 6. Auto GPS reverse-geocoding (1 lookup per non-home/non-custom event group, cached!)
     if geocoder is not None:
@@ -266,16 +291,13 @@ def run_rules_and_grouping_stage(
             if it.event_group_id and it.event_group_id != "EVT_UNDATED":
                 groups_by_id[it.event_group_id].append(it)
 
-        for _gid, members in sorted(groups_by_id.items()):
-            # Skip groups already matched to home_places or custom_places
+        group_meta: list[tuple[str, str, str, list[MediaItem]]] = []
+        for gid, members in sorted(groups_by_id.items()):
+            # Skip groups already matched to custom_places
             if any(m.is_custom_place for m in members):
                 continue
             non_home_gps = [m for m in members if (not m.is_home) and m.lat is not None and m.lon is not None]
             if not non_home_gps:
-                continue
-            # Only geocode if majority of GPS points in the group are outside home
-            gps_all = [m for m in members if m.lat is not None and m.lon is not None]
-            if len(non_home_gps) < (len(gps_all) / 2.0):
                 continue
 
             rep_lat = float(median([m.lat for m in non_home_gps if m.lat is not None]))
@@ -288,5 +310,18 @@ def run_rules_and_grouping_stage(
                         if not m.place_name or m.place_name == "其他住家":
                             m.place_name = geo_label
                             m.is_other_home = False
+                day_key = (members[0].taken_at or "")[:10]
+                group_meta.append((gid, day_key, geo_label, members))
+
+        # Re-merge consecutive same-day groups that resolved to the exact same landmark (e.g. large scenic park)
+        seen_day_place: dict[tuple[str, str], str] = {}
+        for gid, day_key, geo_label, members in group_meta:
+            key = (day_key, geo_label)
+            if day_key and geo_label and key in seen_day_place:
+                target_gid = seen_day_place[key]
+                for m in members:
+                    m.event_group_id = target_gid
+            elif day_key and geo_label:
+                seen_day_place[key] = gid
 
     return items
