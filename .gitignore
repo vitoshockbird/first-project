@@ -48,7 +48,8 @@ weights/
 models/
 checkpoints/
 
-# Large photo & media files
+# Local downloaded master library & media files
+final_library/
 *.raw
 *.cr2
 *.cr3
@@ -61,12 +62,16 @@ checkpoints/
 *.heic
 *.heif
 *.bmp
+*.gif
 *.jpg
 *.jpeg
 *.png
 *.webp
 *.mp4
 *.mov
+*.m4v
+*.3gp
+*.mkv
 *.avi
 
 

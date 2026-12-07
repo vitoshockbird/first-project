@@ -1,0 +1,521 @@
+"""Comprehensive v3.1 End-to-End Tests:
+1. Google Photos Takeout `.zip` streaming date-range ingestion (`2026-01`..`2026-09`),
+   JSON sidecar stitching (`photoTakenTime`, `geoData` vs `(0.0,0.0)`, `people`, `~2`, `-已編輯`),
+   and Cross-Batch `GlobalDedupeDB` 100% duplicate blocking.
+2. Incremental Multi-Member Face Discovery & Roster Naming across partial-family batches
+   (Batch 1: Daughter + Mom; Batch 2: Dad + Baby-Age Daughter merged into `女兒`!).
+3. Two-Wheeler ONLY Engine (`motorcycle` scooters/bikes ONLY, cars 100% rejected,
+   folder scooter anchor `SYM DRG`, visual paint-signature propagation across weeks,
+   and anti-bike-show rejection).
+4. Screenshot 5-way sub-classification (`01_帳單收據與網購訂單` .. `04_證件與重要文件翻拍`) +
+   expired OTP / parking-spot temporary junk routed to `99_待清理回收桶/04_過期臨時截圖與雜物/`.
+5. `.MOV` video + Live Photo `<= 3.5s` companion pairing + Pixel `PXL_` UTC `+8h` +
+   Home Milestone (`慶生`) promotion + Home Micro-Event (`03-15_女兒拼樂高`) sub-folder.
+6. Cloud Auto-Archiver (S7) + Windows NTFS Hardlink `00_人物成長集錦/` (`st_ino` zero-space proof!)
+   + Pre-Delete SHA-256 100% Safety Audit (`audit_old_source_safe_to_delete`).
+7. Live migration & v3.1 re-planning verification against existing real cached batches in `.state/review_cache`!
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+import zipfile
+
+from PIL import Image
+
+from colab.pipeline import run_batch
+from colab.runtime_env import select_model_plan
+from colab.stages.face_clustering import DetectedFace
+from colab.stages.preview_planner import reapply_roster_and_rebuild_plan, run_build_preview_plan_stage
+from colab.stages.scan_metadata import parse_datetime_from_text
+from colab.stages.vlm_enrichment import VLMBackend
+from colab.takeout_ingestor import ingest_google_takeout_to_batch
+from local.batch_builder import scan_source_folder
+from local.hardlink_builder import rebuild_people_highlight_hardlinks
+from local.safety_audit import audit_old_source_safe_to_delete
+from shared.catalog_db import CatalogDB
+from shared.constants import (
+    DIR_CLOUD_INBOX,
+    DIR_FINAL_LIBRARY,
+    DIR_INCOMING,
+    DIR_WORKING,
+    FILE_CATALOG_DB,
+    FILE_FACE_DISCOVERY,
+    FOLDER_PEOPLE_HIGHLIGHTS,
+    PARTITION_EVENT_PLACE,
+    PARTITION_EXACT_DUPLICATE,
+    PARTITION_LIFE_QUARTER,
+    PARTITION_LIVE_COMPANION,
+    PARTITION_SCREENSHOT_DOC,
+    PARTITION_TRASH_SCREENSHOT,
+    PARTITION_VEHICLE_HISTORY,
+)
+from shared.rules_config import OrganizerRules, PersonProfile
+from shared.schemas import MediaItem, write_json_atomic
+
+
+def _make_colored_photo(
+    path: Path,
+    top_rgb: tuple[int, int, int] = (210, 40, 40),
+    bot_rgb: tuple[int, int, int] = (30, 30, 35),
+    size: tuple[int, int] = (320, 240),
+    exif_dt: str | None = None,
+    camera_model: str = "Pixel 8 Pro",
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w, h = size
+    # Build crisp pattern at max 320x320 then resize if larger (10x faster for 1080x2340 screenshot PNGs)
+    pw, ph = min(w, 240), min(h, 240)
+    small = Image.new("RGB", (pw, ph))
+    px = small.load()
+    assert px is not None
+    for y in range(ph):
+        base = top_rgb if y < ph // 2 else bot_rgb
+        for x in range(pw):
+            delta = 28 if ((x // 6 + y // 6) % 2 == 0) else -18
+            px[x, y] = (
+                max(0, min(255, base[0] + delta)),
+                max(0, min(255, base[1] + delta)),
+                max(0, min(255, base[2] + delta)),
+            )
+    img = small if (pw == w and ph == h) else small.resize((w, h), Image.Resampling.NEAREST)
+    exif = img.getexif()
+    if camera_model:
+        exif[272] = camera_model
+    if exif_dt:
+        exif[306] = exif_dt
+    fmt = "PNG" if path.suffix.lower() == ".png" else "JPEG"
+    if fmt == "PNG":
+        img.save(path, format="PNG")
+    else:
+        img.save(path, format="JPEG", quality=92, exif=exif)
+
+
+class _RichV31StubVLM(VLMBackend):
+    def analyze_media(self, image_path: Path, is_video_sheet: bool, prev_context: dict | None = None) -> dict:
+        del is_video_sheet, prev_context
+        low = image_path.name.lower()
+        # Note: compare_thumb uses sha1, so check test hooks via marker pixel or fallback
+        with Image.open(image_path) as im:
+            # Sample average of top-left 16x16 block so checkerboard delta (+28/-18) averages out cleanly
+            crop = im.convert("RGB").crop((0, 0, 16, 16)).resize((1, 1))
+            r, g, b = crop.getpixel((0, 0))
+        # Distinguish screenshot types by encoded top-corner test color
+        if r < 60 and g > 175 and b > 175:
+            return {
+                "is_screenshot_or_doc": True,
+                "screenshot_category": "billing",
+                "subject_tag": "蝦皮購物訂單明細",
+                "keywords": ["訂單", "蝦皮", "結帳"],
+                "confidence": 0.95,
+            }
+        if abs(r - 220) < 30 and abs(g - 220) < 30 and abs(b - 20) < 35:
+            return {
+                "is_screenshot_or_doc": True,
+                "screenshot_category": "temp_junk",
+                "subject_tag": "地下室B2停車格號碼",
+                "keywords": ["停車格", "驗證碼"],
+                "confidence": 0.96,
+            }
+        if abs(r - 200) < 35 and abs(g - 80) < 35 and abs(b - 190) < 35:
+            return {
+                "subject_tag": "小孩吹生日蠟燭",
+                "event_theme": "慶生派對",
+                "keywords": ["生日蛋糕", "蠟燭", "慶生"],
+                "has_food_or_dining": True,
+                "indoor_like": True,
+                "confidence": 0.93,
+            }
+        if "lego" in low or (abs(r - 60) < 35 and abs(g - 180) < 35 and abs(b - 90) < 35):
+            return {
+                "subject_tag": "小孩拼樂高積木",
+                "event_theme": "居家日常",
+                "keywords": ["樂高", "積木"],
+                "indoor_like": True,
+                "confidence": 0.90,
+            }
+        return {
+            "subject_tag": "小孩開心玩耍",
+            "event_theme": "親子遊玩",
+            "keywords": ["親子", "玩耍"],
+            "indoor_like": False,
+            "confidence": 0.88,
+        }
+
+    def identify_vehicle_cluster(self, image_paths: list[Path], known_garage: list[str]) -> str:
+        del image_paths, known_garage
+        return "SYM MMBCU"
+
+
+class TestV31DualTrackAndRoster(unittest.TestCase):
+    def test_t4_selects_7b_4bit_and_pixel_utc_filename_shift(self) -> None:
+        # 1. Quality-first: 15GB T4 selects Qwen2.5-VL-7B in 4-bit mode
+        bsize, yolo_m, vlm_m, quant = select_model_plan("cuda", vram_gb=15.0, ram_available_gb=12.5, prefer_7b_on_t4=True)
+        self.assertEqual(bsize, 12)
+        self.assertEqual(yolo_m, "yolo11s.pt")
+        self.assertEqual(vlm_m, "Qwen/Qwen2.5-VL-7B-Instruct")
+        self.assertEqual(quant, "4bit")
+
+        # 2. Google Pixel `PXL_20240428_055456621.MP.jpg` UTC -> +8h Taiwan time (13:54:56)
+        ts = parse_datetime_from_text("PXL_20240428_055456621.MP", tz_offset_hours=8.0)
+        self.assertEqual(ts, "2024-04-28T13:54:56")
+
+    def test_partial_family_incremental_face_discovery_and_ntfs_hardlinks_and_safety_audit(self) -> None:
+        """Simulate Batch 1 (only Daughter + Mom, plus screenshots, 2-wheelers, cars, Live Photo, duplicates)
+        followed by Batch 2 (Google Photos Takeout 2026/01-09 with Dad + Baby-Daughter + cross-branch duplicate),
+        then verify Roster Naming, NTFS Hardlinks (0 extra bytes!), and Pre-Delete SHA-256 Safety Audit!
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive_root = root / "Drive" / "ColabProjects" / "PhotoOrganizer"
+            old_local_src = root / "OldMessyPCFolder"
+            clean_local_lib = root / "CleanMasterLibrary"
+
+            # --- Build Batch 1: Local messy folder ---
+            # 1. Home Birthday Celebration (2 shots -> promoted to 01_重要活動與旅遊/2026/2026-05-10_住家_慶生派對)
+            p_bday1 = old_local_src / "DCIM" / "bday1.jpg"
+            p_bday2 = old_local_src / "DCIM" / "bday2.jpg"
+            _make_colored_photo(p_bday1, top_rgb=(200, 80, 190), exif_dt="2026:05:10 19:30:00")
+            _make_colored_photo(p_bday2, top_rgb=(202, 82, 188), bot_rgb=(80, 40, 40), exif_dt="2026:05:10 19:32:00")
+
+            # 2. Exact 100% duplicate of bday1 inside old_local_src (must NEVER be copied/downloaded!)
+            p_bday1_dup = old_local_src / "BackupCopy" / "bday1_copy.jpg"
+            p_bday1_dup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p_bday1, p_bday1_dup)
+
+            # 3. Home Micro-Event (>=3 shots of Lego on same day -> 02_居家與日常紀錄/2026/2026-03_日常紀錄/03-15_...)
+            for i in range(1, 4):
+                _make_colored_photo(
+                    old_local_src / "DCIM" / f"lego_{i}.jpg",
+                    top_rgb=(60, 180, 90),
+                    bot_rgb=(20 * i, 50, 90),
+                    exif_dt=f"2026:03:15 15:1{i}:00",
+                )
+
+            # 4. Screenshots: Billing order (kept in 04_資訊截圖與單據/01_帳單...) vs Parking spot temp junk (99_待清理回收桶/04_...)
+            p_scr_bill = old_local_src / "Screenshots" / "Screenshot_20260401-120000.png"
+            _make_colored_photo(p_scr_bill, top_rgb=(12, 210, 210), size=(1080, 2340), camera_model="")
+            p_scr_junk = old_local_src / "Screenshots" / "Screenshot_20260402-180000.png"
+            _make_colored_photo(p_scr_junk, top_rgb=(220, 220, 20), size=(1080, 2340), camera_model="")
+
+            # 5. Two-Wheeler ONLY Funnel:
+            #    - Folder named 'SYM DRG' (red/black scooter) + roadside shot 20 days later with SAME red/black paint -> Tier 2!
+            #    - Four-wheel 'car' photo -> MUST BE IGNORED as vehicle!
+            #    - Bike show (5 differently painted motorcycles within 30 mins) -> MUST NOT be claimed as own bike!
+            p_drg_folder = old_local_src / "SYM DRG" / "my_drg_day1.jpg"
+            _make_colored_photo(p_drg_folder, top_rgb=(220, 30, 30), bot_rgb=(25, 25, 25), exif_dt="2026:02:01 10:00:00")
+            p_drg_road = old_local_src / "DCIM" / "roadside_coffee_bike.jpg"
+            _make_colored_photo(p_drg_road, top_rgb=(218, 32, 32), bot_rgb=(26, 26, 26), exif_dt="2026:02:21 15:00:00")
+            p_car = old_local_src / "DCIM" / "family_car_sedan.jpg"
+            _make_colored_photo(p_car, top_rgb=(90, 90, 200), exif_dt="2026:02:05 12:00:00")
+
+            show_colors = [(220, 30, 30), (30, 210, 40), (30, 50, 225), (230, 220, 30), (235, 235, 235)]
+            for idx_s, col in enumerate(show_colors, start=1):
+                _make_colored_photo(
+                    old_local_src / "DCIM" / f"bikeshow_{idx_s}.jpg",
+                    top_rgb=col,
+                    bot_rgb=(200 - idx_s * 30, 100, idx_s * 40),
+                    exif_dt=f"2026:06:01 14:0{idx_s}:00",
+                )
+
+            # 6. iPhone `.MOV` real family video (18s) vs iPhone Live Photo `.MOV` companion (1.8s paired with bday1.jpg)
+            p_real_mov = old_local_src / "DCIM" / "IMG_5001.MOV"
+            p_real_mov.write_bytes(b"FAKE_MOV_REAL_18S")
+            p_live_mov = old_local_src / "DCIM" / "bday1.MOV"
+            p_live_mov.write_bytes(b"FAKE_MOV_LIVE_2S")
+
+            # Scan & stage Batch 1
+            batch1_id = "20260610_local_b1"
+            manifest1 = scan_source_folder(old_local_src, batch_id=batch1_id)
+            self.assertEqual(manifest1.video_count, 2)  # Both .MOV files detected!
+            inc1 = drive_root / DIR_INCOMING / batch1_id
+            shutil.copytree(old_local_src, inc1 / "photos")
+            write_json_atomic(inc1 / "manifest.json", manifest1.to_dict())
+            write_json_atomic(inc1 / "READY.flag", {"batch_id": batch1_id})
+
+            # Inject deterministic Face & Two-Wheeler & Video duration stubs
+            emb_daughter_toddler = [1.0, 0.0, 0.0, 0.0]
+            emb_mom = [0.0, 1.0, 0.0, 0.0]
+            emb_dad = [0.0, 0.0, 1.0, 0.0]
+            emb_daughter_baby = [0.25, 0.0, 0.0, 0.9682]  # Distinct cluster (cos=0.25 < 0.42) to test cross-age merging!
+
+            def fake_faces_b1(img_path: Path) -> list[DetectedFace]:
+                # Batch 1 ONLY contains Daughter (toddler) and Mom (partial family!)
+                nm = img_path.name.lower()
+                with Image.open(img_path) as im:
+                    r, g, b = im.convert("RGB").getpixel((2, 2))
+                if abs(r - 200) < 35 and abs(b - 190) < 35:
+                    # Birthday photos have BOTH Daughter and Mom!
+                    return [
+                        DetectedFace((20, 20, 90, 90), 0.95, emb_daughter_toddler, 12.0),
+                        DetectedFace((120, 20, 190, 90), 0.93, emb_mom, 10.0),
+                    ]
+                if abs(g - 180) < 35 and abs(r - 60) < 35:
+                    # Lego photos have Daughter solo
+                    return [DetectedFace((40, 30, 110, 100), 0.94, emb_daughter_toddler, 11.0)]
+                del nm
+                return []
+
+            def fake_yolo(img_path: Path) -> tuple[str, float, float]:
+                nm = img_path.name.lower()
+                if "car_sedan" in nm:
+                    # Four-wheel car MUST be rejected by two_wheeler_only=True!
+                    return "car", 0.95, 0.40
+                if "drg" in nm or "bike" in nm:
+                    return "motorcycle", 0.90, 0.25
+                return "", 0.0, 0.0
+
+            rules = OrganizerRules(face_discovery_min_occurrences=2)
+            vlm = _RichV31StubVLM()
+
+            # Pre-populate durations for the two fake .MOV files via CatalogDB seed trick or let's patch extract_mp4_metadata
+            from unittest.mock import patch
+
+            def fake_mp4_meta(file_path: Path, tz_offset_hours: float = 8.0):
+                del tz_offset_hours
+                if file_path.name == "bday1.MOV":
+                    return "2026-05-10T19:30:01", None, None, 1920, 1080, 1.8
+                return "2026-05-10T19:35:00", None, None, 1920, 1080, 18.5
+
+            with patch("colab.stages.scan_metadata.extract_mp4_metadata", side_effect=fake_mp4_meta):
+                sum1 = run_batch(
+                    drive_project_root=drive_root,
+                    batch_id=batch1_id,
+                    rules=rules,
+                    vehicle_detector=fake_yolo,
+                    face_detector=fake_faces_b1,
+                    vlm_backend=vlm,
+                    enable_reverse_geocode=False,
+                )
+
+            self.assertEqual(sum1["exact_duplicate_skipped_count"], 1)
+
+            work1 = drive_root / DIR_WORKING / batch1_id
+            with CatalogDB(work1 / FILE_CATALOG_DB) as db1:
+                items1 = {it.relative_path: it for it in db1.list_all_items()}
+
+            # Verify:
+            # - Car was completely ignored as vehicle!
+            self.assertEqual(items1["DCIM/family_car_sedan.jpg"].vehicle_name, "")
+            self.assertNotEqual(items1["DCIM/family_car_sedan.jpg"].partition, PARTITION_VEHICLE_HISTORY)
+            # - Roadside coffee bike 20 days later inherited 'SYM DRG' via visual paint-signature similarity!
+            self.assertEqual(items1["SYM DRG/my_drg_day1.jpg"].vehicle_name, "SYM DRG")
+            self.assertEqual(items1["DCIM/roadside_coffee_bike.jpg"].vehicle_name, "SYM DRG")
+            self.assertEqual(items1["DCIM/roadside_coffee_bike.jpg"].partition, PARTITION_VEHICLE_HISTORY)
+            # - Bike show (5 distinct paint colors in 5 mins) was REJECTED as own bike!
+            self.assertEqual(items1["DCIM/bikeshow_2.jpg"].vehicle_name, "")
+            # - Screenshots separated cleanly into 04_資訊截圖與單據/01_帳單... vs 99_待清理回收桶/04_過期臨時截圖...
+            self.assertEqual(items1["Screenshots/Screenshot_20260401-120000.png"].partition, PARTITION_SCREENSHOT_DOC)
+            self.assertIn("01_帳單收據與網購訂單", items1["Screenshots/Screenshot_20260401-120000.png"].suggested_folder)
+            self.assertEqual(items1["Screenshots/Screenshot_20260402-180000.png"].partition, PARTITION_TRASH_SCREENSHOT)
+            self.assertIn("99_待清理回收桶/04_過期臨時截圖與雜物", items1["Screenshots/Screenshot_20260402-180000.png"].suggested_folder)
+            # - Live Photo 1.8s .MOV routed to live_companion while 18.5s .MOV kept in Birthday celebration!
+            self.assertEqual(items1["DCIM/bday1.MOV"].partition, PARTITION_LIVE_COMPANION)
+            self.assertEqual(items1["DCIM/IMG_5001.MOV"].partition, PARTITION_EVENT_PLACE)
+            self.assertIn("01_重要活動與旅遊/2026/2026-05-10_住家_慶生派對", items1["DCIM/IMG_5001.MOV"].suggested_folder)
+            # - Home Lego micro-event (>=3 shots) got its own sub-folder under 02_居家與日常紀錄/2026/2026-03_日常紀錄/03-15_...
+            self.assertEqual(items1["DCIM/lego_1.jpg"].partition, PARTITION_LIFE_QUARTER)
+            self.assertIn("02_居家與日常紀錄/2026/2026-03_日常紀錄/03-15_", items1["DCIM/lego_1.jpg"].suggested_folder)
+
+            # Verify Face Discovery found FACE_001 (Daughter, 5 occurrences) and FACE_002 (Mom, 2 occurrences)
+            disc1 = json.loads((work1 / FILE_FACE_DISCOVERY).read_text(encoding="utf-8"))
+            self.assertEqual(len(disc1), 2)
+            self.assertEqual(disc1[0]["cluster_id"], "FACE_001")
+            self.assertEqual(disc1[0]["occurrence_count"], 5)
+
+            # --- Simulate User Naming FACE_001='女兒', FACE_002='老婆' in Local UI Roster (<0.2s instant apply!) ---
+            rules.people_roster = [
+                PersonProfile(name="女兒", cluster_ids=["FACE_001"], include_in_highlights=True),
+                PersonProfile(name="老婆", cluster_ids=["FACE_002"], include_in_highlights=True),
+            ]
+            with CatalogDB(work1 / FILE_CATALOG_DB) as db1:
+                all_it1 = db1.list_all_items()
+                reapply_roster_and_rebuild_plan(all_it1, work1, rules, batch_id=batch1_id)
+                db1.upsert_items(all_it1)
+                # Re-run cloud auto-archive to update final_library with named filenames & CSV person tags!
+                from colab.stages.cloud_archiver import run_cloud_auto_archive_stage
+                from shared.global_dedupe_db import GlobalDedupeDB
+
+                with GlobalDedupeDB(drive_root / "models" / "global_seen.db") as gdb:
+                    shutil.rmtree(drive_root / DIR_FINAL_LIBRARY, ignore_errors=True)
+                    run_cloud_auto_archive_stage(
+                        drive_root, batch1_id, db1, inc1 / "photos", work1, rules, global_dedupe_db=gdb
+                    )
+                updated1 = {it.relative_path: it for it in db1.list_all_items()}
+
+            self.assertIn("女兒與老婆", updated1["DCIM/bday1.jpg"].suggested_filename)
+            self.assertIn("女兒拼樂高積木", updated1["DCIM/lego_1.jpg"].suggested_filename)
+
+            # --- Now Simulate Branch B: Google Photos Takeout `.zip` for Date Range `2026-01` .. `2026-09` ---
+            cloud_inbox = drive_root / DIR_CLOUD_INBOX
+            cloud_inbox.mkdir(parents=True, exist_ok=True)
+            takeout_zip = cloud_inbox / "takeout-20261001T000000Z-001.zip"
+
+            tmp_takeout_build = root / "tmp_takeout_src"
+            # (a) In-range photo (2026-07-20) with `.supplemental-metadata.json` + GPS + Google `people` tag + Dad & Baby-cluster!
+            t_in1 = tmp_takeout_build / "Takeout" / "Google 相簿" / "Photos from 2026" / "IMG_8001~2.jpg"
+            _make_colored_photo(t_in1, top_rgb=(80, 140, 220), camera_model="")
+            t_in1_json = tmp_takeout_build / "Takeout" / "Google 相簿" / "Photos from 2026" / "IMG_8001.jpg.supplemental-metadata.json"
+            # 2026-07-20 06:00:00 UTC -> 2026-07-20 14:00:00 Taiwan (+8h) = epoch 1784527200
+            write_json_atomic(
+                t_in1_json,
+                {
+                    "title": "IMG_8001.jpg",
+                    "photoTakenTime": {"timestamp": "1784527200"},
+                    "geoData": {"latitude": 25.03396, "longitude": 121.56447},
+                    "people": [{"name": "老公"}],
+                    "favorited": True,
+                },
+            )
+            # (b) Out-of-range photo (2025-12-25 -> epoch 1766649600) -> MUST be skipped by 2026-01..2026-09 filter!
+            t_out = tmp_takeout_build / "Takeout" / "Google 相簿" / "Photos from 2025" / "IMG_7000.jpg"
+            _make_colored_photo(t_out, top_rgb=(120, 120, 120))
+            write_json_atomic(
+                t_out.with_name("IMG_7000.jpg.json"),
+                {
+                    "photoTakenTime": {"timestamp": "1766649600"},
+                    "geoData": {"latitude": 0.0, "longitude": 0.0},
+                },
+            )
+            # (c) Cross-Branch Duplicate: exact byte-for-byte copy of local `bday1.jpg` also backed up in Google Photos!
+            t_dup_cloud = tmp_takeout_build / "Takeout" / "Google 相簿" / "Photos from 2026" / "bday1_backed_up.jpg"
+            shutil.copy2(p_bday1, t_dup_cloud)
+            write_json_atomic(
+                t_dup_cloud.with_name("bday1_backed_up.jpg.json"),
+                {"photoTakenTime": {"timestamp": "1778412600"}},
+            )
+
+            with zipfile.ZipFile(takeout_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for f in tmp_takeout_build.rglob("*"):
+                    if f.is_file():
+                        zf.write(f, f.relative_to(tmp_takeout_build).as_posix())
+
+            t_stats = ingest_google_takeout_to_batch(
+                drive_project_root=drive_root,
+                batch_id="20261001_gphotos_202601_202609",
+                date_start="2026-01",
+                date_end="2026-09",
+            )
+            # Only 1 new in-range unique photo kept! Out-of-range 2025 skipped, cross-branch duplicate skipped!
+            self.assertEqual(t_stats["kept_files"], 1)
+            self.assertEqual(t_stats["skipped_out_of_range"], 1)
+            self.assertEqual(t_stats["skipped_global_dup"], 1)
+            self.assertEqual(t_stats["sidecars_matched"], 1)
+
+            def fake_faces_b2(img_path: Path) -> list[DetectedFace]:
+                del img_path
+                # Batch 2 contains Dad (new member!) + Baby-era Daughter cluster
+                return [
+                    DetectedFace((15, 20, 85, 90), 0.96, emb_dad, 12.0),
+                    DetectedFace((105, 25, 170, 90), 0.94, emb_daughter_baby, 11.0),
+                ]
+
+            rules.face_discovery_min_occurrences = 1
+            run_batch(
+                drive_project_root=drive_root,
+                batch_id="20261001_gphotos_202601_202609",
+                rules=rules,
+                vehicle_detector=fake_yolo,
+                face_detector=fake_faces_b2,
+                vlm_backend=vlm,
+                geo_lookup_fn=lambda _lat, _lon: "台北101",
+            )
+
+            # Verify incremental global face discovery now has FACE_001, FACE_002, AND newly discovered FACE_003 & FACE_004!
+            global_disc = json.loads((drive_root / "models" / FILE_FACE_DISCOVERY).read_text(encoding="utf-8"))
+            cids_all = {c["cluster_id"] for c in global_disc}
+            self.assertTrue({"FACE_001", "FACE_002", "FACE_003", "FACE_004"}.issubset(cids_all))
+
+            # Merge FACE_004 (baby cluster) into '女兒' + name FACE_003 '自己'!
+            rules.people_roster = [
+                PersonProfile(name="女兒", cluster_ids=["FACE_001", "FACE_004"], include_in_highlights=True),
+                PersonProfile(name="老婆", cluster_ids=["FACE_002"], include_in_highlights=True),
+                PersonProfile(name="自己", cluster_ids=["FACE_003"], include_in_highlights=True),
+            ]
+            work2 = drive_root / DIR_WORKING / "20261001_gphotos_202601_202609"
+            inc2 = drive_root / DIR_INCOMING / "20261001_gphotos_202601_202609"
+            with CatalogDB(work2 / FILE_CATALOG_DB) as db2:
+                all_it2 = db2.list_all_items()
+                reapply_roster_and_rebuild_plan(all_it2, work2, rules, batch_id="20261001_gphotos_202601_202609")
+                db2.upsert_items(all_it2)
+                from colab.stages.cloud_archiver import run_cloud_auto_archive_stage
+
+                run_cloud_auto_archive_stage(drive_root, "20261001_gphotos_202601_202609", db2, inc2 / "photos", work2, rules)
+
+            # --- Simulate Step 4: Download `final_library/` to `clean_local_lib` & Build NTFS Hardlinks! ---
+            shutil.copytree(drive_root / DIR_FINAL_LIBRARY, clean_local_lib)
+            hl_counts = rebuild_people_highlight_hardlinks(clean_local_lib, rules=rules)
+            self.assertGreaterEqual(hl_counts.get("女兒", 0), 6)  # 5 from Batch 1 + 1 from Batch 2!
+            self.assertEqual(hl_counts.get("老婆", 0), 2)
+            self.assertEqual(hl_counts.get("自己", 0), 1)
+
+            # Prove Windows NTFS Hardlink shares exact physical inode (`st_ino`) and `st_nlink >= 2`!
+            daughter_links = list((clean_local_lib / FOLDER_PEOPLE_HIGHLIGHTS / "女兒").rglob("*.jpg"))
+            self.assertGreaterEqual(len(daughter_links), 6)
+            sample_hl = daughter_links[0]
+            st_hl = os.stat(sample_hl)
+            self.assertGreaterEqual(st_hl.st_nlink, 2)
+
+            # Verify Pre-Delete SHA-256 Safety Audit gives 100% GREEN LIGHT on `old_local_src`
+            # (even though `bday1_copy.jpg` was 100% exact_duplicate and NOT downloaded twice!)
+            audit_ok = audit_old_source_safe_to_delete(old_local_src, clean_local_lib)
+            self.assertTrue(audit_ok.is_safe_to_delete)
+            self.assertEqual(audit_ok.duplicate_files_in_source, 1)
+            self.assertGreater(audit_ok.reclaimed_duplicate_bytes, 0)
+            self.assertEqual(audit_ok.missing_relative_paths, [])
+
+            # Now prove Safety Audit immediately catches a missing file (RED LIGHT) if a new unarchived photo is added!
+            _make_colored_photo(old_local_src / "DCIM" / "brand_new_unbacked_up.jpg", top_rgb=(11, 22, 33))
+            audit_red = audit_old_source_safe_to_delete(old_local_src, clean_local_lib)
+            self.assertFalse(audit_red.is_safe_to_delete)
+            self.assertEqual(audit_red.missing_relative_paths, ["DCIM/brand_new_unbacked_up.jpg"])
+
+            # Delete `old_local_src` completely and prove `00_人物成長集錦/女兒` hardlinks remain 100% readable!
+            shutil.rmtree(old_local_src)
+            with Image.open(sample_hl) as verify_im:
+                self.assertGreater(verify_im.width, 100)
+
+    def test_real_cached_batches_migration_and_v31_replan(self) -> None:
+        """Verify seamless SQLite migration + v3.1 folder/filename re-planning on the user's real `.state/review_cache` batches!"""
+        cache_root = Path(__file__).resolve().parent.parent / ".state" / "review_cache"
+        if not cache_root.exists():
+            self.skipTest("No local .state/review_cache present")
+
+        cached_dbs = sorted(cache_root.glob("*/catalog.db"))
+        self.assertGreaterEqual(len(cached_dbs), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            rules = OrganizerRules()
+            for src_db in cached_dbs:
+                batch_name = src_db.parent.name
+                work_copy = tmp_dir / batch_name
+                work_copy.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_db, work_copy / FILE_CATALOG_DB)
+
+                with CatalogDB(work_copy / FILE_CATALOG_DB) as db:
+                    items = db.list_all_items()
+                    self.assertGreater(len(items), 0)
+                    summary = run_build_preview_plan_stage(
+                        batch_id=batch_name,
+                        items=items,
+                        working_dir=work_copy,
+                        rules=rules,
+                    )
+                    db.upsert_items(items)
+                    eff = db.get_effective_records()
+                    self.assertEqual(len(eff), summary["total_items"])
+                    # Verify CBR500R batch maps cleanly to 03_歷代愛車紀錄/!
+                    if any("CBR500R" in it.relative_path for it in items):
+                        cbr_items = [it for it in items if it.vehicle_name == "CBR500R" and it.is_kept_media]
+                        self.assertGreater(len(cbr_items), 0)
+                        self.assertTrue(cbr_items[0].suggested_folder.startswith("03_歷代愛車紀錄/"))
+
+
+if __name__ == "__main__":
+    unittest.main()

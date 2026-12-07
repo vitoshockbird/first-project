@@ -1,4 +1,4 @@
-"""Shared JSON-serializable schemas for Local UI <-> Google Drive <-> Colab handoff."""
+"""Shared JSON-serializable schemas for Local UI <-> Google Drive <-> Colab handoff (v3.1)."""
 
 from __future__ import annotations
 
@@ -16,29 +16,32 @@ def utc_now_iso() -> str:
 
 @dataclass
 class SourceFileEntry:
-    """Metadata for a single local photo or MP4 registered in manifest.json."""
+    """Metadata for a single local or Takeout photo/video registered in manifest.json."""
 
     relative_path: str
     size_bytes: int
     mtime_iso: str
     extension: str
     media_type: str = "photo"  # "photo" | "video"
+    sha256_hint: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SourceFileEntry:
         ext = str(data["extension"]).lower()
+        default_mtype = "video" if ext in {".mp4", ".mov", ".m4v", ".3gp", ".mkv"} else "photo"
         return cls(
             relative_path=str(data["relative_path"]),
             size_bytes=int(data["size_bytes"]),
             mtime_iso=str(data["mtime_iso"]),
             extension=ext,
-            media_type=str(data.get("media_type", "video" if ext == ".mp4" else "photo")),
+            media_type=str(data.get("media_type", default_mtype)),
+            sha256_hint=str(data.get("sha256_hint", "")),
         )
 
 
 @dataclass
 class BatchManifest:
-    """Created locally and uploaded to incoming/<batch_id>/manifest.json."""
+    """Created locally or by Takeout ingestor and saved to incoming/<batch_id>/manifest.json."""
 
     batch_id: str
     created_at: str
@@ -48,8 +51,11 @@ class BatchManifest:
     photo_count: int = 0
     video_count: int = 0
     excluded_trash_count: int = 0
+    source_branch: str = "local"  # "local" | "google_takeout"
+    date_filter_start: str = ""   # Optional YYYY-MM-DD inclusive
+    date_filter_end: str = ""     # Optional YYYY-MM-DD inclusive
     files: list[SourceFileEntry] = field(default_factory=list)
-    schema_version: str = "2.0"
+    schema_version: str = "3.1"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -66,8 +72,11 @@ class BatchManifest:
             photo_count=int(data.get("photo_count", sum(1 for f in files if f.media_type == "photo"))),
             video_count=int(data.get("video_count", sum(1 for f in files if f.media_type == "video"))),
             excluded_trash_count=int(data.get("excluded_trash_count", 0)),
+            source_branch=str(data.get("source_branch", "local")),
+            date_filter_start=str(data.get("date_filter_start", "")),
+            date_filter_end=str(data.get("date_filter_end", "")),
             files=files,
-            schema_version=str(data.get("schema_version", "2.0")),
+            schema_version=str(data.get("schema_version", "3.1")),
         )
 
 
@@ -84,6 +93,9 @@ class RuntimeInfo:
     selected_yolo_model: str = ""
     selected_vlm_model: str = ""
     selected_vlm_quant: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RuntimeInfo:
@@ -105,7 +117,7 @@ class BatchStatus:
     """Written by Colab to working/<batch_id>/status.json with progress & rolling ETA."""
 
     batch_id: str
-    state: str = "queued"  # queued | running | pending_gpu | completed | failed
+    state: str = "queued"  # queued | running | pending_gpu | completed | archived | failed
     current_stage: str = ""
     processed_count: int = 0
     total_count: int = 0
@@ -115,6 +127,7 @@ class BatchStatus:
     completed_stages: list[str] = field(default_factory=list)
     updated_at: str = field(default_factory=utc_now_iso)
     runtime_info: RuntimeInfo = field(default_factory=RuntimeInfo)
+    auto_archived: bool = False
     error: str = ""
     notes: str = ""
 
@@ -136,37 +149,106 @@ class BatchStatus:
             completed_stages=list(data.get("completed_stages", [])),
             updated_at=str(data.get("updated_at", utc_now_iso())),
             runtime_info=RuntimeInfo.from_dict(data.get("runtime_info", {})),
+            auto_archived=bool(data.get("auto_archived", False)),
             error=str(data.get("error", "")),
             notes=str(data.get("notes", "")),
         )
 
 
 @dataclass
+class FaceClusterInfo:
+    """Discovered frequent face cluster surfaced to the Local UI '常見人臉點名簿'."""
+
+    cluster_id: str
+    occurrence_count: int
+    sample_thumbs: list[str] = field(default_factory=list)  # relative to working/<batch>/ or models/
+    google_people_hint: str = ""  # Pre-filled hint if Google Photos Takeout 'people' tag existed
+    centroid_embedding: list[float] = field(default_factory=list)
+    assigned_name: str = ""
+    include_in_highlights: bool = False
+    first_seen_date: str = ""
+    last_seen_date: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FaceClusterInfo:
+        return cls(
+            cluster_id=str(data["cluster_id"]),
+            occurrence_count=int(data.get("occurrence_count", 0)),
+            sample_thumbs=[str(p) for p in data.get("sample_thumbs", [])],
+            google_people_hint=str(data.get("google_people_hint", "")),
+            centroid_embedding=[float(x) for x in data.get("centroid_embedding", [])],
+            assigned_name=str(data.get("assigned_name", "")),
+            include_in_highlights=bool(data.get("include_in_highlights", False)),
+            first_seen_date=str(data.get("first_seen_date", "")),
+            last_seen_date=str(data.get("last_seen_date", "")),
+        )
+
+
+@dataclass
+class VehicleClusterInfo:
+    """Discovered 2-wheeler visual cluster (scooter/motorcycle) surfaced for auto/manual naming."""
+
+    cluster_id: str
+    occurrence_count: int
+    distinct_days: int
+    date_span: str
+    inferred_name: str
+    sample_thumbs: list[str] = field(default_factory=list)
+    centroid_signature: list[float] = field(default_factory=list)
+    confirmed_own_bike: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> VehicleClusterInfo:
+        return cls(
+            cluster_id=str(data["cluster_id"]),
+            occurrence_count=int(data.get("occurrence_count", 0)),
+            distinct_days=int(data.get("distinct_days", 1)),
+            date_span=str(data.get("date_span", "")),
+            inferred_name=str(data.get("inferred_name", "")),
+            sample_thumbs=[str(p) for p in data.get("sample_thumbs", [])],
+            centroid_signature=[float(x) for x in data.get("centroid_signature", [])],
+            confirmed_own_bike=bool(data.get("confirmed_own_bike", True)),
+        )
+
+
+@dataclass
 class MediaItem:
-    """Full analytical record for one photo or MP4 stored in SQLite catalog.db."""
+    """Full analytical record for one photo or video stored in SQLite catalog.db (v3.1)."""
 
     relative_path: str
     orig_name: str
     media_type: str = "photo"  # "photo" | "video"
     size_bytes: int = 0
     mtime_iso: str = ""
+    source_branch: str = "local"  # "local" | "google_takeout"
 
-    # S1: Metadata, GPS, thumbnails
+    # S1: Metadata, GPS, Takeout sidecar tags, thumbnails
     taken_at: str = ""
-    time_source: str = ""  # exif | mp4_meta | filename | folder | mtime
+    time_source: str = ""  # takeout_json | exif | mp4_meta | filename | folder | mtime
     camera_model: str = ""
     lat: float | None = None
     lon: float | None = None
     width: int = 0
     height: int = 0
     duration_sec: float = 0.0
+    is_favorited: bool = False
+    takeout_people_json: str = "[]"
     grid_thumb_rel: str = ""
     compare_thumb_rel: str = ""
     contact_sheet_rel: str = ""
 
-    # S2: Dedupe, quality, indoor & burst
+    # S2: Exact/Global/Perceptual dedupe, Live Photo pairing, Screenshots, Quality & Burst
     sha256: str = ""
+    phash: str = ""
     is_exact_dup: bool = False
+    is_global_dup: bool = False
+    is_near_dup: bool = False
     dup_of_path: str = ""
     dhash: str = ""
     cull_score: float = 0.0
@@ -176,21 +258,33 @@ class MediaItem:
     best_ref_src: str = ""
     best_ref_score: float = 0.0
     is_bad_quality: bool = False
+    is_live_companion: bool = False
+    live_pair_path: str = ""
+    is_screenshot: bool = False
+    screenshot_category: str = ""
+    is_temp_junk: bool = False
 
-    # S3: YOLO vehicle detection
+    # S3: Two-wheeler (scooter / motorcycle ONLY) detection & visual signature
     yolo_has_vehicle: bool = False
     yolo_vehicle_label: str = ""
     yolo_vehicle_conf: float = 0.0
     yolo_vehicle_area_ratio: float = 0.0
+    vehicle_signature_json: str = "[]"
 
-    # S4: Places, home, vehicles (Tier 1/2/3), family issues, event grouping
+    # S3b: Multi-member face clustering & recognition
+    face_count: int = 0
+    face_quality_bonus: float = 0.0
+    face_cluster_ids_json: str = "[]"
+    person_names_json: str = "[]"
+
+    # S4: Places, home, 2-wheeler ownership funnel, family issues, event grouping
     is_home: bool = False
     is_other_home: bool = False
     is_custom_place: bool = False
     place_name: str = ""
     geo_place_name: str = ""
     vehicle_name: str = ""
-    vehicle_tier: int = 0  # 0=none, 1=folder, 2=neighbor, 3=vlm
+    vehicle_tier: int = 0  # 0=none, 1=folder, 2=visual_or_neighbor, 3=cluster_vlm
     vehicle_cluster_id: str = ""
     vehicle_tier3_candidate: bool = False
     is_family_issue: bool = False
@@ -200,7 +294,7 @@ class MediaItem:
     is_kept_media: bool = True
     event_group_id: str = ""
 
-    # S5: Rich VLM enrichment (extracted once so future searches never need re-running AI)
+    # S5: Rich VLM enrichment (7B-ready)
     scene_tag: str = ""
     place_hint: str = ""
     subject_tag: str = ""
@@ -209,7 +303,7 @@ class MediaItem:
     vlm_confidence: float = 0.0
     vlm_status: str = "pending"  # pending | done | skipped | pending_gpu
 
-    # S6: Preview plan (virtual organization; no physical file move in v1)
+    # S6: Virtual preview & v3.1 organization plan
     partition: str = ""
     suggested_folder: str = ""
     suggested_filename: str = ""
@@ -218,6 +312,7 @@ class MediaItem:
     s1_done: bool = False
     s2_done: bool = False
     s3_done: bool = False
+    s3b_face_done: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

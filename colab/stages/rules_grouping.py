@@ -1,10 +1,13 @@
-"""S4: Location/Home resolution, 3-Tier Vehicle Funnel (Tiers 1-2 + Tier-3 candidates),
-Family Issues path keyword protection, and Event/Life-Record clustering."""
+"""S4: Location/Home resolution, 4-Layer Two-Wheeler High-Turnover Ownership Funnel
+(Folder Anchor -> Visual/Temporal Same-Bike Propagation -> Anti-Bike-Show Ownership Clustering),
+Family Issues path protection, and Spatial/Temporal Event Clustering (v3.1)."""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
+import hashlib
+import json
 import math
 from pathlib import Path
 import re
@@ -13,12 +16,23 @@ from statistics import median
 from PIL import Image, ImageOps
 
 from colab.stages.dedupe_quality import _compare_thumb_path
+from colab.stages.face_clustering import cosine_similarity
 from colab.stages.geocoder import CachedReverseGeocoder
 from colab.stages.scan_metadata import save_resized_thumb
+from shared.constants import DIR_THUMBS_VEHICLES, FILE_VEHICLE_DISCOVERY, FILE_VEHICLE_ROSTER
 from shared.rules_config import GeoPlace, OrganizerRules
-from shared.schemas import MediaItem
+from shared.schemas import MediaItem, VehicleClusterInfo, read_json, write_json_atomic
 
 _GENERIC_DATE_FOLDER_RE = re.compile(r"^(?:19|20)\d{2}(?:[-_]?(?:0[1-9]|1[0-2]))?(?:[-_]?(?:0[1-9]|[12]\d|3[01]))?$")
+
+# Heuristic regex for folder names written as bike/scooter models even if not yet in bike_garage!
+_AUTO_BIKE_FOLDER_MODEL_RE = re.compile(
+    r"(?i)\b(?:cbr\d+|cb\d+r?|mt[-_]?\d+|yzf[-_]?r\d+|ninja\s*\d*|zx[-_]?\d+r?|z\d{3,4}|"
+    r"sv\d+|gsx[-_]?r?\d+|tuono\s*\d*|rs\d{3}|duke\s*\d+|rc\d{3}|trident\s*660|daytona\s*\d+|"
+    r"xmax|tmax|nmax|bws|force\s*2?\.?0?|smax|augur|勁戰|六代戰|五代戰|drg\s*bt?|mmbcu|曼巴|"
+    r"jet\s*s[lr]?|fiddle|krv|rts\s*\d*|racing\s*s?|雷霆|新名流|大地名流|gogoro|vespa|偉士牌|"
+    r"ct125|monkey\s*125|msx\s*125|grom|crf\d+|adv\s*\d+|forza\s*\d+|rebel\s*\d+|cl\d{3})\b"
+)
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -61,7 +75,7 @@ def _is_ignored_folder(folder_name: str, ignore_set: set[str]) -> bool:
 
 
 def _match_tier1_vehicle_from_path(relative_path: str, rules: OrganizerRules, ignore_set: set[str]) -> str:
-    """Tier 1: match vehicle canonical name or alias against non-ignored parent folder names."""
+    """Tier 1: match two-wheeler model against garage aliases OR recognizable scooter/motorcycle folder names."""
     parts = [p for p in Path(relative_path).parts[:-1] if not _is_ignored_folder(p, ignore_set)]
     if not parts:
         return ""
@@ -72,15 +86,53 @@ def _match_tier1_vehicle_from_path(relative_path: str, rules: OrganizerRules, ig
             for alias in candidates:
                 if alias and alias in low:
                     return profile.name
+        # Dynamic recognition if user named a folder after a new scooter/bike model not yet in garage!
+        m = _AUTO_BIKE_FOLDER_MODEL_RE.search(folder)
+        if m:
+            return m.group(0).strip().upper()
     return ""
 
 
 def _yolo_qualifies_vehicle(item: MediaItem, rules: OrganizerRules) -> bool:
+    if rules.two_wheeler_only and item.yolo_vehicle_label and item.yolo_vehicle_label != "motorcycle":
+        return False
     return (
         item.yolo_has_vehicle
         and item.yolo_vehicle_conf >= rules.vehicle_conf_threshold
         and item.yolo_vehicle_area_ratio >= rules.vehicle_min_area_ratio
     )
+
+
+def _parse_sig(item: MediaItem) -> list[float]:
+    if not item.vehicle_signature_json or item.vehicle_signature_json == "[]":
+        return []
+    try:
+        raw = json.loads(item.vehicle_signature_json)
+        return [float(x) for x in raw] if isinstance(raw, list) else []
+    except Exception:
+        return []
+
+
+def _load_vehicle_roster_overrides(models_dir: Path | None) -> dict[str, tuple[str, bool]]:
+    """Return {cluster_id: (assigned_bike_name, confirmed_own_bike)} from Drive models/vehicle_roster.json."""
+    if models_dir is None:
+        return {}
+    p = models_dir / FILE_VEHICLE_ROSTER
+    if not p.exists():
+        return {}
+    try:
+        raw = read_json(p)
+        if isinstance(raw, dict):
+            out: dict[str, tuple[str, bool]] = {}
+            for cid, val in raw.items():
+                if isinstance(val, dict):
+                    out[str(cid)] = (str(val.get("name", "")), bool(val.get("confirmed_own_bike", True)))
+                elif isinstance(val, str):
+                    out[str(cid)] = (val, True)
+            return out
+    except Exception:
+        pass
+    return {}
 
 
 def run_rules_and_grouping_stage(
@@ -89,12 +141,14 @@ def run_rules_and_grouping_stage(
     working_dir: Path,
     rules: OrganizerRules,
     geocoder: CachedReverseGeocoder | None = None,
+    models_dir: Path | None = None,
 ) -> list[MediaItem]:
-    """Apply location, home, family_issues path keywords, vehicle Tier 1/2/3-candidate, and event grouping."""
+    """Apply location, home, family_issues protection, 4-Layer Two-Wheeler Funnel, and event grouping."""
     ignore_set = {f.strip().lower() for f in rules.ignore_folder_names}
     keywords_lower = [k.strip().lower() for k in rules.keywords_in_path if k.strip()]
+    vehicle_roster_map = _load_vehicle_roster_overrides(models_dir)
 
-    # 1. Location, home inference, path-based family_issues (exempt from quality cull), Tier-1 vehicle
+    # 1. Location, home inference, path-based family_issues, and Tier-1 folder vehicle match
     for item in items:
         item.is_home = False
         item.is_other_home = False
@@ -106,7 +160,6 @@ def run_rules_and_grouping_stage(
         item.vehicle_tier3_candidate = False
         item.event_group_id = ""
 
-        # Path keyword check for family_issues (runs before quality cull protection)
         low_path = item.relative_path.lower()
         matched_kw = next((kw for kw in keywords_lower if kw in low_path), "")
         if matched_kw:
@@ -117,7 +170,6 @@ def run_rules_and_grouping_stage(
                     if item.family_issue_reason
                     else f"path_keyword:{matched_kw}"
                 )
-            # Ensure crisp 960px compare thumbnail exists for review
             if item.media_type == "photo" and not item.compare_thumb_rel:
                 rel_cmp, abs_cmp = _compare_thumb_path(working_dir, item.relative_path)
                 src_file = photos_root / item.relative_path
@@ -130,106 +182,221 @@ def run_rules_and_grouping_stage(
                     except Exception:
                         pass
 
-        # Location & Home
-        if item.lat is not None and item.lon is not None:
-            home_hit = _match_nearest_place(item.lat, item.lon, rules.home_places)
-            if home_hit:
-                item.is_home = True
-                item.place_name = home_hit.name
-            else:
-                custom_hit = _match_nearest_place(item.lat, item.lon, rules.custom_places)
-                if custom_hit:
-                    item.is_custom_place = True
-                    item.place_name = custom_hit.name
-        elif rules.enable_other_home_inference and item.indoor_like:
-            item.is_other_home = True
-            item.place_name = "其他住家"
+        if not item.is_screenshot:
+            if item.lat is not None and item.lon is not None:
+                home_hit = _match_nearest_place(item.lat, item.lon, rules.home_places)
+                if home_hit:
+                    item.is_home = True
+                    item.place_name = home_hit.name
+                else:
+                    custom_hit = _match_nearest_place(item.lat, item.lon, rules.custom_places)
+                    if custom_hit:
+                        item.is_custom_place = True
+                        item.place_name = custom_hit.name
+            elif rules.enable_other_home_inference and item.indoor_like:
+                item.is_other_home = True
+                item.place_name = "其他住家"
 
-        # Tier-1 vehicle match from parent folder name
-        if not item.is_exact_dup:
+        if not item.is_exact_dup and not item.is_near_dup and not item.is_screenshot:
             t1_bike = _match_tier1_vehicle_from_path(item.relative_path, rules, ignore_set)
             if t1_bike:
                 item.vehicle_name = t1_bike
                 item.vehicle_tier = 1
 
-    # 2. Tier-2 vehicle inheritance: same calendar day or within +-12h of confirmed Tier-1 vehicle + YOLO hit
-    tier1_anchors: list[tuple[datetime, str]] = []
+    # 2. Tier-2 Two-Wheeler Inheritance:
+    #    (a) Same calendar day or +-12h of confirmed Tier-1 bike + YOLO motorcycle hit
+    #    (b) Visual Paint/Shape Appearance Match (>= vehicle_visual_sim_threshold) within +-90 days of Tier-1 bike!
+    tier1_anchors: list[tuple[datetime | None, str, list[float]]] = []
     for item in items:
         if item.vehicle_tier == 1 and item.vehicle_name:
-            dt = _parse_dt(item.taken_at)
-            if dt is not None:
-                tier1_anchors.append((dt, item.vehicle_name))
+            tier1_anchors.append((_parse_dt(item.taken_at), item.vehicle_name, _parse_sig(item)))
 
     neighbor_secs = rules.vehicle_neighbor_hours * 3600.0
+    ownership_era_secs = 90.0 * 86400.0
+    vis_thresh = rules.vehicle_visual_sim_threshold
+
     for item in items:
-        if item.is_exact_dup or item.vehicle_tier > 0:
+        if item.is_exact_dup or item.is_near_dup or item.is_screenshot or item.vehicle_tier > 0:
             continue
         if not _yolo_qualifies_vehicle(item, rules):
             continue
         dt = _parse_dt(item.taken_at)
-        if dt is None:
-            continue
+        sig = _parse_sig(item)
         best_bike = ""
-        best_delta = float("inf")
-        for anchor_dt, bike_name in tier1_anchors:
-            delta = abs((dt - anchor_dt).total_seconds())
-            same_day = dt.date() == anchor_dt.date()
-            if (same_day or delta <= neighbor_secs) and delta < best_delta:
-                best_delta = delta
-                best_bike = bike_name
+        best_score = -1.0
+
+        for anchor_dt, bike_name, anchor_sig in tier1_anchors:
+            # Temporal neighbor match (same day or +-12h)
+            if dt is not None and anchor_dt is not None:
+                delta = abs((dt - anchor_dt).total_seconds())
+                same_day = dt.date() == anchor_dt.date()
+                if same_day or delta <= neighbor_secs:
+                    score = 2.0 - (delta / max(1.0, neighbor_secs))
+                    if score > best_score:
+                        best_score = score
+                        best_bike = bike_name
+                        continue
+                # Visual appearance match across high-turnover ownership era (<= 90 days)
+                if sig and anchor_sig and delta <= ownership_era_secs:
+                    sim = cosine_similarity(sig, anchor_sig)
+                    if sim >= max(0.84, vis_thresh) and sim > best_score:
+                        best_score = sim
+                        best_bike = bike_name
+
         if best_bike:
             item.vehicle_name = best_bike
             item.vehicle_tier = 2
 
-    # 3. Tier-3 vehicle candidate clustering: >= min_series items OR >= min_days distinct days within window
+    # 3. Anti-Bike-Show Check & Visual+Temporal Ownership Clustering for Unmatched Two-Wheelers
     unmatched_vehicles = [
         it
         for it in items
-        if not it.is_exact_dup and it.vehicle_tier == 0 and _yolo_qualifies_vehicle(it, rules)
+        if not it.is_exact_dup
+        and not it.is_near_dup
+        and not it.is_screenshot
+        and it.vehicle_tier == 0
+        and _yolo_qualifies_vehicle(it, rules)
     ]
     unmatched_vehicles.sort(key=lambda x: (x.taken_at or "9999", x.relative_path))
 
+    # Detect motorcycle show / parking-lot gathering bursts (>= 5 visually diverse bikes within 2 hours)
+    bike_show_paths: set[str] = set()
+    for i, pivot in enumerate(unmatched_vehicles):
+        p_dt = _parse_dt(pivot.taken_at)
+        p_sig = _parse_sig(pivot)
+        if p_dt is None or not p_sig or pivot.is_home:
+            continue
+        window_peers = [
+            other
+            for other in unmatched_vehicles
+            if (o_dt := _parse_dt(other.taken_at)) is not None and abs((o_dt - p_dt).total_seconds()) <= 7200.0
+        ]
+        if len(window_peers) >= 5:
+            # Count how many distinct paint/shape clusters exist in this 2-hour window
+            distinct_sigs: list[list[float]] = []
+            for peer in window_peers:
+                ps = _parse_sig(peer)
+                if not ps:
+                    continue
+                if not any(cosine_similarity(ps, ds) >= 0.76 for ds in distinct_sigs):
+                    distinct_sigs.append(ps)
+            if len(distinct_sigs) >= 4:
+                for peer in window_peers:
+                    bike_show_paths.add(peer.relative_path)
+
+    own_candidates = [it for it in unmatched_vehicles if it.relative_path not in bike_show_paths]
+
+    # Cluster by visual paint/shape similarity + ownership window (default 45 days)
     window_secs = rules.vehicle_tier3_window_days * 86400.0
     v_clusters: list[list[MediaItem]] = []
-    for cand in unmatched_vehicles:
-        dt = _parse_dt(cand.taken_at)
-        if not v_clusters or dt is None:
-            v_clusters.append([cand])
-            continue
-        prev_dt = _parse_dt(v_clusters[-1][-1].taken_at)
-        if prev_dt is not None and abs((dt - prev_dt).total_seconds()) <= window_secs:
-            v_clusters[-1].append(cand)
+    v_centroids: list[list[float]] = []
+
+    for cand in own_candidates:
+        c_dt = _parse_dt(cand.taken_at)
+        c_sig = _parse_sig(cand)
+        matched_idx = -1
+        best_sim = -1.0
+
+        for idx_c, members in enumerate(v_clusters):
+            last_dt = _parse_dt(members[-1].taken_at)
+            time_ok = (c_dt is not None and last_dt is not None and abs((c_dt - last_dt).total_seconds()) <= window_secs)
+            if not time_ok:
+                continue
+            cent = v_centroids[idx_c]
+            if c_sig and cent:
+                sim = cosine_similarity(c_sig, cent)
+                # Tight temporal proximity (<= 3 days) allows slightly wider angle variation; longer gap requires high paint match
+                min_req = (vis_thresh - 0.08) if abs((c_dt - last_dt).total_seconds()) <= 3 * 86400.0 else vis_thresh
+                if sim >= min_req and sim > best_sim:
+                    best_sim = sim
+                    matched_idx = idx_c
+            elif abs((c_dt - last_dt).total_seconds()) <= 3 * 86400.0:
+                matched_idx = idx_c
+                break
+
+        if matched_idx >= 0:
+            v_clusters[matched_idx].append(cand)
+            if c_sig and v_centroids[matched_idx]:
+                # Smoothly update cluster paint signature
+                prev_c = v_centroids[matched_idx]
+                merged = [0.75 * a + 0.25 * b for a, b in zip(prev_c, c_sig)]
+                norm = math.sqrt(sum(x * x for x in merged)) or 1.0
+                v_centroids[matched_idx] = [x / norm for x in merged]
         else:
             v_clusters.append([cand])
+            v_centroids.append(c_sig)
 
     cluster_seq = 0
-    for cluster in v_clusters:
+    discovered_v_clusters: list[VehicleClusterInfo] = []
+    for idx_c, cluster in enumerate(v_clusters):
         distinct_days = {
-            _parse_dt(m.taken_at).date()
+            dt.date()
             for m in cluster
-            if _parse_dt(m.taken_at) is not None
+            if (dt := _parse_dt(m.taken_at)) is not None
         }
         if len(cluster) >= rules.vehicle_tier3_min_series or len(distinct_days) >= rules.vehicle_tier3_min_days:
             cluster_seq += 1
             cid = f"VEH_CLU_{cluster_seq:03d}"
+            roster_hit = vehicle_roster_map.get(cid)
+            if roster_hit and not roster_hit[1]:
+                # User explicitly unchecked this cluster ("非自家車")
+                continue
+            assigned_bike_name = roster_hit[0].strip() if roster_hit else ""
             for member in cluster:
-                member.vehicle_tier3_candidate = True
                 member.vehicle_cluster_id = cid
+                if assigned_bike_name:
+                    member.vehicle_name = assigned_bike_name
+                    member.vehicle_tier = 2
+                else:
+                    member.vehicle_tier3_candidate = True
 
-    # 4. Determine kept_media (protecting path-matched family_issues from quality cull)
+            sorted_days = sorted(str(d) for d in distinct_days)
+            span_txt = (
+                f"{sorted_days[0]} ~ {sorted_days[-1]}"
+                if len(sorted_days) >= 2
+                else (sorted_days[0] if sorted_days else "未定日期")
+            )
+            thumbs: list[str] = []
+            for m in cluster[:4]:
+                stem = hashlib.sha1(m.relative_path.encode("utf-8")).hexdigest()[:14]
+                rel_vt = f"{DIR_THUMBS_VEHICLES}/{stem}.jpg"
+                if (working_dir / rel_vt).exists():
+                    thumbs.append(rel_vt)
+                elif m.grid_thumb_rel:
+                    thumbs.append(m.grid_thumb_rel)
+            discovered_v_clusters.append(
+                VehicleClusterInfo(
+                    cluster_id=cid,
+                    occurrence_count=len(cluster),
+                    distinct_days=max(1, len(distinct_days)),
+                    date_span=span_txt,
+                    inferred_name=assigned_bike_name,
+                    sample_thumbs=thumbs,
+                    centroid_signature=[round(x, 4) for x in v_centroids[idx_c][:24]],
+                    confirmed_own_bike=True,
+                )
+            )
+
+    if discovered_v_clusters:
+        write_json_atomic(working_dir / FILE_VEHICLE_DISCOVERY, [vc.to_dict() for vc in discovered_v_clusters])
+
+    # 4. Determine kept_media (protecting family_issues & favorited items; isolating duplicates/bursts/live companions)
     for item in items:
-        if item.is_exact_dup:
+        if item.is_exact_dup or item.is_near_dup or item.is_live_companion:
             item.is_kept_media = False
-        elif item.is_family_issue:
+        elif item.is_family_issue or item.is_favorited:
             item.is_kept_media = True
+        elif item.is_screenshot:
+            item.is_kept_media = not item.is_temp_junk
         elif item.media_type == "video":
-            item.is_kept_media = True
+            item.is_kept_media = not item.is_bad_quality
         else:
             item.is_kept_media = bool(item.is_best_in_burst == 1 and not item.is_bad_quality)
 
-    # 5. Event / life-record clustering on non-family_issue, non-home kept_media
-    # Home photos stay in life_quarter and act as natural trip boundaries between morning/afternoon outings.
-    kept_non_issue = [it for it in items if it.is_kept_media and not it.is_family_issue]
+    # 5. Event / life-record clustering on non-family_issue, non-screenshot, non-home kept_media
+    kept_non_issue = [
+        it for it in items if it.is_kept_media and not it.is_family_issue and not it.is_screenshot
+    ]
     dated_kept: list[tuple[datetime, MediaItem]] = []
     undated_kept: list[MediaItem] = []
     for it in kept_non_issue:
@@ -250,7 +417,6 @@ def run_rules_and_grouping_stage(
 
     for dt, it in dated_kept:
         if it.is_home:
-            # Home shots belong in 家庭生活紀錄, never merged into an outside event folder
             it.event_group_id = ""
             saw_home_since_last_outing = True
             prev_dt = dt
@@ -293,7 +459,6 @@ def run_rules_and_grouping_stage(
 
         group_meta: list[tuple[str, str, str, list[MediaItem]]] = []
         for gid, members in sorted(groups_by_id.items()):
-            # Skip groups already matched to custom_places
             if any(m.is_custom_place for m in members):
                 continue
             non_home_gps = [m for m in members if (not m.is_home) and m.lat is not None and m.lon is not None]
@@ -313,7 +478,6 @@ def run_rules_and_grouping_stage(
                 day_key = (members[0].taken_at or "")[:10]
                 group_meta.append((gid, day_key, geo_label, members))
 
-        # Re-merge consecutive same-day groups that resolved to the exact same landmark (e.g. large scenic park)
         seen_day_place: dict[tuple[str, str], str] = {}
         for gid, day_key, geo_label, members in group_meta:
             key = (day_key, geo_label)

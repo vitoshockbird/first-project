@@ -1,4 +1,4 @@
-"""Dynamic hardware detection, model auto-selection, rolling ETA, and memory hygiene for Colab."""
+"""Dynamic hardware detection, model auto-selection (Quality-First 7B VLM), rolling ETA, and memory hygiene."""
 
 from __future__ import annotations
 
@@ -53,23 +53,36 @@ def _detect_gpu() -> tuple[str, str, float]:
     return "cpu", "", 0.0
 
 
-def select_model_plan(device: str, vram_gb: float, ram_available_gb: float) -> tuple[int, str, str, str]:
-    """Return (batch_size, yolo_model, vlm_model, vlm_quant) tailored to Colab hardware."""
+def select_model_plan(
+    device: str,
+    vram_gb: float,
+    ram_available_gb: float,
+    prefer_7b_on_t4: bool = True,
+) -> tuple[int, str, str, str]:
+    """Return (batch_size, yolo_model, vlm_model, vlm_quant) tailored to Colab hardware.
+
+    v3.1 Quality-First upgrade:
+    - On L4 / A100 (>= 20 GB VRAM): Qwen2.5-VL-7B-Instruct in BF16.
+    - On T4 (14-16 GB VRAM): Qwen2.5-VL-7B-Instruct in NF4 4-bit (~6.2 GB VRAM) when
+      `prefer_7b_on_t4=True`, delivering 7B reasoning accuracy safely within 12GB system RAM!
+    """
     if device != "cuda":
         return 8, "", "", "cpu_skip"
 
     if vram_gb >= 20.0:
-        # L4 (22.5 GB) / A100 (40/80 GB)
         batch_size = 24
-        yolo_model = "yolo11s.pt"
+        yolo_model = "yolo11m.pt"
         vlm_model = "Qwen/Qwen2.5-VL-7B-Instruct"
         vlm_quant = "bf16"
     elif vram_gb >= 12.0:
-        # T4 (14.5-15 GB VRAM) with ~12-13 GB system RAM -> 3B FP16 is fast, clean, and OOM-safe
         batch_size = 12
         yolo_model = "yolo11s.pt"
-        vlm_model = "Qwen/Qwen2.5-VL-3B-Instruct"
-        vlm_quant = "fp16"
+        if prefer_7b_on_t4:
+            vlm_model = "Qwen/Qwen2.5-VL-7B-Instruct"
+            vlm_quant = "4bit"
+        else:
+            vlm_model = "Qwen/Qwen2.5-VL-3B-Instruct"
+            vlm_quant = "fp16"
     else:
         batch_size = 8
         yolo_model = "yolo11n.pt"
@@ -83,11 +96,13 @@ def select_model_plan(device: str, vram_gb: float, ram_available_gb: float) -> t
     return batch_size, yolo_model, vlm_model, vlm_quant
 
 
-def detect_runtime_info() -> RuntimeInfo:
+def detect_runtime_info(prefer_7b_on_t4: bool = True) -> RuntimeInfo:
     """Inspect current Colab/local hardware and auto-select the best model stack."""
     device, gpu_name, vram_gb = _detect_gpu()
     ram_total_gb, ram_available_gb = _detect_ram_gb()
-    batch_size, yolo_model, vlm_model, vlm_quant = select_model_plan(device, vram_gb, ram_available_gb)
+    batch_size, yolo_model, vlm_model, vlm_quant = select_model_plan(
+        device, vram_gb, ram_available_gb, prefer_7b_on_t4=prefer_7b_on_t4
+    )
     return RuntimeInfo(
         device=device,
         gpu_name=gpu_name,
@@ -102,7 +117,7 @@ def detect_runtime_info() -> RuntimeInfo:
 
 
 def release_memory() -> None:
-    """Explicitly reclaim Python and CUDA memory between chunks."""
+    """Explicitly reclaim Python and CUDA memory between stages and chunks."""
     gc.collect()
     try:
         import torch  # type: ignore

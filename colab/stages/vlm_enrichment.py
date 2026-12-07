@@ -1,6 +1,6 @@
-"""S5: Dynamic Multimodal VLM enrichment (v2.3: anti-restaurant hallucination guard,
-chronological temporal context injection, bidirectional consistency smoothing,
-strict anti-false-positive family_issues, unified family vocabulary, 3-image landmark consensus).
+"""S5: Dynamic Multimodal VLM enrichment (v3.1: Qwen2.5-VL-7B ready, screenshot 5-way sub-classifier,
+expired temp-junk detector, audio-assisted video naming, anti-restaurant hallucination guard,
+bidirectional consistency smoothing, and Two-Wheeler ONLY model identification).
 """
 
 from __future__ import annotations
@@ -16,12 +16,21 @@ from typing import Any, Callable
 
 from colab.runtime_env import release_memory
 from colab.stages.geocoder import is_road_or_address_only
+from shared.constants import (
+    FILE_VEHICLE_DISCOVERY,
+    SCREENSHOT_CAT_BILLING,
+    SCREENSHOT_CAT_CHAT,
+    SCREENSHOT_CAT_ID_DOC,
+    SCREENSHOT_CAT_INFO,
+    SCREENSHOT_CAT_OTHER,
+    SCREENSHOT_CAT_TEMP_JUNK,
+)
 from shared.rules_config import OrganizerRules
-from shared.schemas import MediaItem, RuntimeInfo
+from shared.schemas import MediaItem, RuntimeInfo, read_json, write_json_atomic
 
 ProgressCallback = Callable[[int, int, str], None]
 
-_EXCLUDE_VEHICLE_LABELS = {"非自家車", "車展", "無", "none", "unknown", "other"}
+_EXCLUDE_VEHICLE_LABELS = {"非自家車", "車展", "汽車", "四輪汽車", "路人車", "無", "none", "unknown", "other"}
 _NULL_TOKENS = {"無", "無。", "沒有", "未知", "不明", "不詳", "none", "null", "n/a", "na", "-", "—", "無明顯招牌"}
 _VALID_VISUAL_FAMILY_REASONS = ("小孩大哭", "明顯受傷", "物品摔碎", "激烈衝突")
 _SLEEP_FALSE_POSITIVE_HINTS = ("睡覺", "睡著", "午睡", "小睡", "休息", "推車", "閉眼", "看起來", "不舒服", "發呆")
@@ -45,6 +54,37 @@ _FOOD_EVIDENCE_WORDS = (
     "吃麵", "吃點心", "吃蛋糕", "吃冰", "喝飲料", "喝水", "喝湯",
 )
 
+# Deterministic screenshot keyword buckets (backs up VLM classification)
+_SCREENSHOT_TEMP_JUNK_WORDS = (
+    "驗證碼", "otp", "取貨碼", "取件碼", "取貨條碼", "停車格", "車位號碼", "車位照",
+    "外送進度", "訂單配送中", "排隊號碼", "叫號單", "測速測試", "鬧鐘截圖", "鎖定畫面誤觸",
+)
+_SCREENSHOT_BILLING_WORDS = (
+    "帳單", "收據", "發票", "訂單", "轉帳", "匯款", "刷卡", "交易明細", "付款成功",
+    "結帳", "購物車", "蝦皮", "momo", "pchome", "繳費", "稅單", "報價單", "估價單",
+)
+_SCREENSHOT_CHAT_WORDS = (
+    "對話", "聊天", "訊息", "群組", "line", "messenger", "whatsapp", "ig限動",
+    "貼文截圖", "留言截圖", "朋友圈", "動態截圖",
+)
+_SCREENSHOT_ID_DOC_WORDS = (
+    "身分證", "健保卡", "護照", "駕照", "行照", "戶口名簿", "合約", "契約", "保單",
+    "診斷證明", "收據正本", "畢業證書", "獎狀", "存摺",
+)
+_SCREENSHOT_INFO_WORDS = (
+    "課表", "聯絡簿", "學校通知", "幼兒園", "托嬰", "門診表", "掛號", "衛教",
+    "疫苗", "食譜", "教學", "攻略", "筆記", "行程表", "地圖路線", "營業資訊",
+)
+
+_VALID_SCREENSHOT_CATS = {
+    SCREENSHOT_CAT_BILLING,
+    SCREENSHOT_CAT_CHAT,
+    SCREENSHOT_CAT_INFO,
+    SCREENSHOT_CAT_ID_DOC,
+    SCREENSHOT_CAT_OTHER,
+    SCREENSHOT_CAT_TEMP_JUNK,
+}
+
 # In-process cache so multi-batch Colab runs reuse the loaded VLM weights without reloading
 _VLM_BACKEND_CACHE: dict[tuple[str, str], VLMBackend] = {}
 
@@ -62,7 +102,6 @@ def is_meaningful_place_hint(hint: str) -> bool:
     h = clean_vlm_text(hint, max_len=16)
     if not h or h in _GENERIC_PLACE_HINTS or is_road_or_address_only(h):
         return False
-    # Reject noisy short ASCII logos/signs like 'JW', 'OK', 'NEW DONUTS!'
     has_cjk = bool(re.search(r"[\u4e00-\u9fff]", h))
     if not has_cjk:
         return False
@@ -74,13 +113,10 @@ def normalize_memory_phrase(text: str, child_term: str = "小孩") -> str:
     s = clean_vlm_text(text, max_len=24)
     if not s:
         return ""
-    # Remove any accidental leading '無' artifact
     if s.startswith("無") and len(s) >= 3 and not s.startswith(("無人", "無敵")):
         s = s[1:]
-    # Strip noisy English/exclamation tokens accidentally prepended (e.g. 'JW兒童', 'NEW_DONUTS!')
     s = re.sub(r"^[A-Za-z0-9!_.\-\s]{1,14}(?=[\u4e00-\u9fff])", "", s).strip()
 
-    # Protect compound nouns BEFORE normalizing child synonyms so 嬰兒車 never becomes 小孩車
     pre_replacements = [
         ("嬰兒推車", "推車"),
         ("寶寶推車", "推車"),
@@ -114,9 +150,33 @@ def normalize_memory_phrase(text: str, child_term: str = "小孩") -> str:
     for old, new in replacements:
         s = s.replace(old, new)
     s = s.replace("__KIDS_ZONE__", "兒童遊戲區").replace("__KIDS_PARK__", "兒童樂園")
-    # Collapse accidental doubled child_term (e.g. 小孩小孩 -> 小孩)
     s = s.replace(f"{child_term}{child_term}", child_term)
     return s.strip("_ ")[:22]
+
+
+def classify_screenshot_category(
+    raw_vlm_category: str,
+    subject_tag: str,
+    keywords: list[str],
+    orig_name: str = "",
+) -> str:
+    """Resolve screenshot sub-category via VLM structured field + deterministic keyword rules."""
+    cat = clean_vlm_text(raw_vlm_category, max_len=20).lower()
+    joined = " ".join([subject_tag or "", *(keywords or []), orig_name or ""]).lower()
+
+    if cat == SCREENSHOT_CAT_TEMP_JUNK or any(w in joined for w in _SCREENSHOT_TEMP_JUNK_WORDS):
+        return SCREENSHOT_CAT_TEMP_JUNK
+    if cat == SCREENSHOT_CAT_ID_DOC or any(w in joined for w in _SCREENSHOT_ID_DOC_WORDS):
+        return SCREENSHOT_CAT_ID_DOC
+    if cat == SCREENSHOT_CAT_BILLING or any(w in joined for w in _SCREENSHOT_BILLING_WORDS):
+        return SCREENSHOT_CAT_BILLING
+    if cat == SCREENSHOT_CAT_CHAT or any(w in joined for w in _SCREENSHOT_CHAT_WORDS):
+        return SCREENSHOT_CAT_CHAT
+    if cat == SCREENSHOT_CAT_INFO or any(w in joined for w in _SCREENSHOT_INFO_WORDS):
+        return SCREENSHOT_CAT_INFO
+    if cat in _VALID_SCREENSHOT_CATS:
+        return cat
+    return SCREENSHOT_CAT_OTHER
 
 
 def validate_visual_family_issue(
@@ -136,7 +196,6 @@ def validate_visual_family_issue(
     for canonical in _VALID_VISUAL_FAMILY_REASONS:
         if canonical in reason:
             return True, canonical
-    # Map obvious short synonyms to canonical labels, reject vague essays
     if "哭" in reason:
         return True, "小孩大哭"
     if "傷" in reason or "流血" in reason or "撞" in reason or "摔傷" in reason:
@@ -176,7 +235,6 @@ def validate_verified_family_issue(
     if not has_distress:
         return False, ""
 
-    # If pass-1 caption itself described a calm/happy scene, require near-certainty (>= 0.94)
     if any(calm in (subject_tag or "") for calm in _CALM_SUBJECT_HINTS) and issue_confidence < 0.94:
         return False, ""
     return True, canonical
@@ -238,7 +296,7 @@ def _dhash_distance(h1: str, h2: str) -> int | None:
 
 
 def apply_temporal_consistency(items: list[MediaItem], child_term: str = "小孩") -> None:
-    """Bidirectional temporal smoothing within each event group to keep adjacent shots/MP4s consistent."""
+    """Bidirectional temporal smoothing within each event group to keep adjacent shots/videos consistent."""
     generic_subjects = {
         "",
         "紀錄",
@@ -253,7 +311,7 @@ def apply_temporal_consistency(items: list[MediaItem], child_term: str = "小孩
 
     groups: dict[str, list[MediaItem]] = defaultdict(list)
     for it in items:
-        if it.is_kept_media and it.event_group_id:
+        if it.is_kept_media and it.event_group_id and not it.is_screenshot:
             groups[it.event_group_id].append(it)
 
     for _gid, members in groups.items():
@@ -262,7 +320,6 @@ def apply_temporal_consistency(items: list[MediaItem], child_term: str = "小孩
         ordered = sorted(members, key=lambda x: (x.taken_at or "9999", x.relative_path))
         dts = [_parse_iso_dt(m.taken_at) for m in ordered]
 
-        # Pass 1: Suppress isolated dining place_hint outliers surrounded by non-dining shots within +-180s
         for idx, it in enumerate(ordered):
             if not _has_dining_token(it.place_hint) or dts[idx] is None:
                 continue
@@ -290,7 +347,6 @@ def apply_temporal_consistency(items: list[MediaItem], child_term: str = "小孩
                 if _has_dining_token(it.event_theme):
                     it.event_theme = ""
 
-        # Pass 2: Rescue empty/generic subject_tag from nearby same-activity shots (e.g. adjacent MP4s or bursts)
         for idx, it in enumerate(ordered):
             if it.subject_tag not in generic_subjects or dts[idx] is None:
                 continue
@@ -311,7 +367,6 @@ def apply_temporal_consistency(items: list[MediaItem], child_term: str = "小孩
                 tight_gap = delta <= 60.0 and it.indoor_like == other.indoor_like
                 if not (both_videos or same_visual or tight_gap):
                     continue
-                # Prefer same media_type (especially MP4 <-> MP4) and closer timestamp
                 score = delta - (40.0 if both_videos else 0.0)
                 if score < best_score:
                     best_score = score
@@ -322,7 +377,6 @@ def apply_temporal_consistency(items: list[MediaItem], child_term: str = "小孩
                 if not it.place_hint and best_hint and "公園" not in best_hint:
                     it.place_hint = best_hint
 
-        # Pass 3: Unify missing place_hint for tight identical-subject bursts (<= 45s) & sync scene_tag
         for idx, it in enumerate(ordered):
             if not it.place_hint and it.subject_tag and dts[idx] is not None:
                 for j, other in enumerate(ordered):
@@ -349,15 +403,13 @@ class VLMBackend(ABC):
 
     @abstractmethod
     def identify_vehicle_cluster(self, image_paths: list[Path], known_garage: list[str]) -> str:
-        """Return short vehicle model name, or '非自家車' / '車展' to exclude."""
+        """Return short two-wheeler model name, or '非自家車' / '車展' to exclude."""
 
     def identify_group_landmark(self, image_paths: list[Path], gps_hint: str) -> str:
-        """Optional: inspect 2-3 group photos + GPS hint to infer a major landmark/mall/park name."""
         del image_paths, gps_hint
         return ""
 
     def verify_family_issue(self, image_path: Path, suspected_reason: str, subject_tag: str) -> dict[str, Any]:
-        """Optional 2nd-opinion visual check for Pass-1 family_issues candidates."""
         del image_path, subject_tag
         return {
             "confirmed": True,
@@ -368,7 +420,7 @@ class VLMBackend(ABC):
 
 
 class QwenVLBackend(VLMBackend):
-    """Auto-selected Qwen2.5-VL (7B BF16 on L4/A100, 3B FP16 on T4), cached on Colab local SSD."""
+    """Auto-selected Qwen2.5-VL-7B (BF16 on L4/A100, 4-bit NF4 on T4), cached on Colab local SSD."""
 
     def __init__(self, model_id: str, quant: str, models_dir: Path, child_term: str = "小孩") -> None:
         del models_dir
@@ -379,7 +431,11 @@ class QwenVLBackend(VLMBackend):
 
         self.child_term = child_term
         colab_cache = Path("/content/hf_cache")
-        cache_path = colab_cache if (colab_cache.parent.exists() and os.name != "nt") else Path(tempfile.gettempdir()) / "hf_cache"
+        cache_path = (
+            colab_cache
+            if (colab_cache.parent.exists() and os.name != "nt")
+            else Path(tempfile.gettempdir()) / "hf_cache"
+        )
         cache_path.mkdir(parents=True, exist_ok=True)
         cache_dir = str(cache_path)
 
@@ -405,7 +461,7 @@ class QwenVLBackend(VLMBackend):
         self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, **load_kwargs)
         self.model.eval()
 
-    def _generate(self, image_paths: list[Path], prompt: str, max_new_tokens: int = 200) -> str:
+    def _generate(self, image_paths: list[Path], prompt: str, max_new_tokens: int = 240) -> str:
         from PIL import Image
         import torch  # type: ignore
 
@@ -444,32 +500,38 @@ class QwenVLBackend(VLMBackend):
         is_video_sheet: bool,
         prev_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        kind = "這是一段家庭影片抽樣拼成的 2x2 畫面" if is_video_sheet else "這是一張家庭相簿照片"
+        kind = "這是一段家庭影片抽樣拼成的 2x2 畫面" if is_video_sheet else "這是一張相簿影像"
         c = self.child_term
         context_note = ""
         if prev_context:
             prev_parts = [p for p in (prev_context.get("place_hint"), prev_context.get("subject_tag")) if p]
+            audio_hint = str(prev_context.get("audio_hint", "") or "").strip()
+            notes: list[str] = []
             if prev_parts:
                 delta_s = int(prev_context.get("delta_sec", 0))
-                context_note = (
-                    f"\n（時間脈絡參考：{delta_s} 秒前於同一地點剛拍過「{' / '.join(prev_parts)}」。"
-                    "若本畫面仍在同一區、同一台展示櫃或延續同一個活動，請保持場域與物件用詞一致；"
-                    "若畫面已明確換到新場景則以本畫面為主。）"
-                )
+                notes.append(f"{delta_s} 秒前同地剛拍過「{' / '.join(prev_parts)}」")
+            if audio_hint:
+                notes.append(f"本段影片語音提到：「{audio_hint[:45]}」")
+            if notes:
+                context_note = f"\n（輔助脈絡：{'；'.join(notes)}。）"
+
         prompt = (
             f"{kind}。{context_note}\n"
             "請用繁體中文嚴格只輸出 JSON（沒有資訊就填 \"\" 空字串，禁止填「無」）：\n"
-            '{"has_food_or_dining": true或false（嚴格規則：只有畫面清楚看到真實食物、飲料、餐具、菜單或正在進食才為true；木頭展示櫃、音樂盒試聽櫃、觸控互動櫃、玩具桌、造型座椅若沒看到食物與餐具一律必須為false！）, '
-            '"place_hint": "僅填明確中文場域名如木育森林、兒童遊戲區、公園、書店；禁止把沒食物的木桌/展示櫃猜成餐廳，只有has_food_or_dining為true才可填餐廳；不確定或路過英文招牌請填\\"\\"", '
-            f'"subject_tag": "2到8字具體畫面動作與物件，小朋友一律稱『{c}』，例如{c}騎木馬、{c}操作展示櫃、{c}玩玩具、{c}睡覺、{c}爬繩索、{c}在大型兔子雕像前；禁止寫空泛的『{c}在餐廳』或『{c}在拍照』", '
-            '"event_theme": "2到4字活動主題如親子出遊、室內遊戲、逛街遊玩、公園玩耍、騎車出遊；只有has_food_or_dining為true才可填餐廳聚餐，不確定填\\"\\"", '
-            '"keywords": ["3到5個具體可見的繁體中文物件/動作關鍵詞；若has_food_or_dining為true須寫出看到的食物或餐具"], '
+            '{"is_screenshot_or_doc": true或false（手機螢幕截圖、網購訂單、對話畫面、翻拍帳單/證件/車位號碼牌為true，一般攝影照片為false）, '
+            '"screenshot_category": "若is_screenshot_or_doc為true，從 billing(帳單收據訂單) / chat(對話社群) / parenting_info(育兒學校食譜資訊) / id_contract(證件合約保單) / temp_junk(過期驗證碼/取貨碼/臨時車位號碼/外送進度) / other_screen 六選一，否則填\\"\\"", '
+            '"is_useless_junk": true或false（口袋誤觸全黑、不小心拍到純地板/鞋子特寫、嚴重失焦廢片、或一次性車位號碼牌為true，正常照片一律false）, '
+            '"has_food_or_dining": true或false（只有清楚看到真實食物、飲料、餐具、菜單或正在進食才為true；木頭展示櫃、玩具桌一律false）, '
+            '"place_hint": "僅填明確中文場域名如木育森林、兒童遊戲區、公園、書店；不確定填\\"\\"", '
+            f'"subject_tag": "2到10字具體主體動作或截圖內容摘要，小朋友稱『{c}』，例如{c}騎木馬、{c}吹生日蠟燭、蝦皮訂單明細、LINE對話紀錄", '
+            '"event_theme": "2到6字活動主題如親子出遊、慶生派對、除夕圍爐、公園玩耍、騎車出遊；不確定填\\"\\"", '
+            '"keywords": ["3到5個繁體中文具體關鍵詞"], '
             '"indoor_like": true或false, '
-            '"is_family_issue": true或false（嚴格規則：只有清楚看到『小孩大哭(張嘴流淚) / 明顯受傷 / 物品摔碎 / 激烈衝突』才為true；小孩睡覺、推車午睡、閉眼休息、發呆、微皺眉、正常玩耍吃飯一律必須為false！）, '
+            '"is_family_issue": true或false（只有清楚看到『小孩大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突』才為true，睡覺休息一律false）, '
             '"family_issue_reason": "若is_family_issue為true只能從 小孩大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突 四選一，否則填\\"\\"", '
             '"confidence": 0.0到1.0}'
         )
-        raw = self._generate([image_path], prompt, max_new_tokens=220)
+        raw = self._generate([image_path], prompt, max_new_tokens=250)
         parsed = self._extract_json(raw)
         has_food_raw = parsed.get("has_food_or_dining")
         has_food: bool | None = bool(has_food_raw) if isinstance(has_food_raw, bool) else None
@@ -477,7 +539,11 @@ class QwenVLBackend(VLMBackend):
         subject_tag = normalize_memory_phrase(parsed.get("subject_tag", parsed.get("scene_tag", "")), c)
         event_theme = clean_vlm_text(parsed.get("event_theme", ""), max_len=12)
         kws_raw = parsed.get("keywords", [])
-        keywords = [clean_vlm_text(k, 16) for k in kws_raw if clean_vlm_text(k, 16)][:8] if isinstance(kws_raw, list) else []
+        keywords = (
+            [clean_vlm_text(k, 16) for k in kws_raw if clean_vlm_text(k, 16)][:8]
+            if isinstance(kws_raw, list)
+            else []
+        )
         place_hint, subject_tag, event_theme = sanitize_dining_hallucination(
             place_hint,
             subject_tag,
@@ -487,6 +553,9 @@ class QwenVLBackend(VLMBackend):
             child_term=c,
         )
         return {
+            "is_screenshot_or_doc": bool(parsed.get("is_screenshot_or_doc", False)),
+            "screenshot_category": clean_vlm_text(parsed.get("screenshot_category", ""), max_len=20),
+            "is_useless_junk": bool(parsed.get("is_useless_junk", False)),
             "has_food_or_dining": has_food,
             "scene_tag": subject_tag or place_hint,
             "place_hint": place_hint if is_meaningful_place_hint(place_hint) else "",
@@ -496,11 +565,10 @@ class QwenVLBackend(VLMBackend):
             "indoor_like": bool(parsed.get("indoor_like", False)),
             "is_family_issue": bool(parsed.get("is_family_issue", False)),
             "family_issue_reason": clean_vlm_text(parsed.get("family_issue_reason", ""), max_len=30),
-            "confidence": float(parsed.get("confidence", 0.7)),
+            "confidence": float(parsed.get("confidence", 0.75)),
         }
 
     def verify_family_issue(self, image_path: Path, suspected_reason: str, subject_tag: str) -> dict[str, Any]:
-        """Dedicated 2nd-opinion adversarial check to crush 3B false positives on happy/calm photos."""
         prompt = (
             f"你是一位極度嚴格的家庭相簿複核員。初審懷疑這張照片屬於「{suspected_reason}」（初審場景：{subject_tag or '一般畫面'}）。\n"
             "請先客觀觀察照片裡人物的表情、距離、身體狀態與周圍物品，寫出具體可見證據（evidence），再嚴格判斷是否『真的』發生嚴重家庭問題：\n"
@@ -523,7 +591,7 @@ class QwenVLBackend(VLMBackend):
     def identify_group_landmark(self, image_paths: list[Path], gps_hint: str) -> str:
         prompt = (
             f"這 {len(image_paths)} 張照片於同一天同地點拍攝，GPS 區域為「{gps_hint}」。"
-            "請結合室內建築中庭配置、大型裝置（例如裕隆城大型兔子展、木育森林、誠品等）與台灣常見商場/公園/景點，"
+            "請結合室內建築中庭配置、大型裝置與台灣常見商場/公園/景點，"
             "判斷最明確的單一地標名稱（例如「新店裕隆城」、「大安森林公園」）。"
             '若無法確定具體地標請填 "" 空字串，嚴禁猜測或填馬路名。只輸出 JSON：{"landmark": ""}'
         )
@@ -535,10 +603,11 @@ class QwenVLBackend(VLMBackend):
     def identify_vehicle_cluster(self, image_paths: list[Path], known_garage: list[str]) -> str:
         garage_hint = "、".join(known_garage)
         prompt = (
-            f"這幾張是同一時間段拍攝的車輛照片。使用者的歷代車庫參考包含：{garage_hint}。"
-            "請判斷這是否是使用者的自家車或機車並給出簡短車款名稱（例如 CBR500R、Street Triple 675 等）。"
-            "若明顯是路人車輛、車展或展示間車輛，請直接回覆「非自家車」或「車展」。"
-            '嚴格只輸出 JSON：{"vehicle_name": "車款名稱或非自家車或車展"}'
+            f"這幾張是同一時間段拍攝的二輪機車（速克達或檔車）照片。常見車款參考包含：{garage_hint}。\n"
+            "嚴格規則：\n"
+            "1. 只處理『二輪機車（速克達、白牌/黃牌/紅牌檔車）』！若畫面主體是四輪汽車、貨車、腳踏車、路邊一整排陌生機車或車展展示車，請一律回覆「非自家車」。\n"
+            "2. 若這是車主個人拍攝的二輪愛車，請辨識最準確的簡短車款型號（例如 CBR500R、SYM DRG、MMBCU、勁戰、Street Triple 675、MT-07、Vespa 等；若改裝看不出確切型號可填如『黃牌街車』或『運動速克達』）。\n"
+            '嚴格只輸出 JSON：{"vehicle_name": "二輪車款名稱或非自家車"}'
         )
         raw = self._generate(image_paths, prompt, max_new_tokens=64)
         parsed = self._extract_json(raw)
@@ -570,13 +639,19 @@ def run_vlm_enrichment_stage(
     chunk_size: int = 2,
     on_progress: ProgressCallback | None = None,
 ) -> tuple[list[MediaItem], bool]:
-    """Run VLM enrichment, strict family_issues gating, 3-image group landmark consensus, and Tier-3 vehicles."""
-    targets = [it for it in items if it.is_kept_media]
+    """Run VLM enrichment, screenshot 5-way sub-classification, family_issues verification, and 2-wheeler naming."""
+    targets = [it for it in items if (it.is_kept_media or it.is_screenshot) and not it.is_exact_dup and not it.is_near_dup]
     total = len(targets)
 
     if vlm_backend is None:
         if runtime_info.device != "cuda" or not runtime_info.selected_vlm_model:
+            # Even without GPU, run deterministic keyword screenshot classification for screenshot items
             for it in targets:
+                if it.is_screenshot and not it.screenshot_category:
+                    it.screenshot_category = classify_screenshot_category("", it.subject_tag, [], it.orig_name)
+                    if it.screenshot_category == SCREENSHOT_CAT_TEMP_JUNK:
+                        it.is_temp_junk = True
+                        it.is_kept_media = False
                 if it.vlm_status != "done":
                     it.vlm_status = "pending_gpu"
             return items, False
@@ -591,7 +666,6 @@ def run_vlm_enrichment_stage(
             )
             _VLM_BACKEND_CACHE[cache_key] = vlm_backend
 
-    # 1. Per-item single-pass rich VLM extraction in chronological order (flushes every `chunk_size=2` items)
     ordered_targets = sorted(
         targets,
         key=lambda x: (x.event_group_id or "", x.taken_at or "9999", x.relative_path),
@@ -609,7 +683,7 @@ def run_vlm_enrichment_stage(
             item.vlm_status = "skipped"
             continue
 
-        prev_ctx: dict[str, Any] | None = None
+        prev_ctx: dict[str, Any] = {}
         if item.event_group_id and item.event_group_id in last_by_group:
             prev_item = last_by_group[item.event_group_id]
             cur_dt = _parse_iso_dt(item.taken_at)
@@ -623,9 +697,13 @@ def run_vlm_enrichment_stage(
                         "subject_tag": prev_item.subject_tag,
                         "media_type": prev_item.media_type,
                     }
+        if item.audio_transcript and not item.is_family_issue:
+            prev_ctx["audio_hint"] = item.audio_transcript[:60]
 
         if accepts_prev_ctx:
-            result = vlm_backend.analyze_media(img_path, is_video_sheet=is_sheet, prev_context=prev_ctx)
+            result = vlm_backend.analyze_media(
+                img_path, is_video_sheet=is_sheet, prev_context=prev_ctx or None
+            )
         else:
             result = vlm_backend.analyze_media(img_path, is_video_sheet=is_sheet)
 
@@ -635,6 +713,24 @@ def run_vlm_enrichment_stage(
         )
         raw_theme = clean_vlm_text(result.get("event_theme", ""), max_len=12)
         kws_list = [clean_vlm_text(k, 16) for k in (result.get("keywords") or []) if clean_vlm_text(k, 16)]
+
+        # Screenshot & temporary junk classification
+        if bool(result.get("is_screenshot_or_doc", False)) and not item.camera_model:
+            item.is_screenshot = True
+        if item.is_screenshot:
+            item.screenshot_category = classify_screenshot_category(
+                str(result.get("screenshot_category", "")),
+                raw_subj,
+                kws_list,
+                item.orig_name,
+            )
+            if item.screenshot_category == SCREENSHOT_CAT_TEMP_JUNK:
+                item.is_temp_junk = True
+                item.is_kept_media = False
+        elif bool(result.get("is_useless_junk", False)) and not item.is_favorited and not item.is_family_issue:
+            item.is_temp_junk = True
+            item.is_bad_quality = True
+            item.is_kept_media = False
 
         has_food_raw = result.get("has_food_or_dining")
         has_food: bool | None = bool(has_food_raw) if isinstance(has_food_raw, bool) else None
@@ -652,48 +748,48 @@ def run_vlm_enrichment_stage(
         item.event_theme = san_theme
 
         if raw_hint and raw_hint not in kws_list and not is_meaningful_place_hint(raw_hint) and not _has_dining_token(raw_hint):
-            # Keep background signs like 'NEW DONUTS' in searchable keywords, NOT in filenames
             kws_list.append(raw_hint)
         if kws_list:
             item.keywords_json = json.dumps(list(dict.fromkeys(kws_list))[:10], ensure_ascii=False)
 
         item.scene_tag = item.subject_tag or item.place_hint
 
-        if item.lat is None and result.get("indoor_like") is not None:
+        if not item.is_screenshot and item.lat is None and result.get("indoor_like") is not None:
             item.indoor_like = bool(result["indoor_like"])
             if rules.enable_other_home_inference and item.indoor_like and not item.place_name:
                 item.is_other_home = True
                 item.place_name = "其他住家"
 
         conf = float(result.get("confidence", 0.0))
-        valid_issue, canonical_reason = validate_visual_family_issue(
-            bool(result.get("is_family_issue", False)),
-            str(result.get("family_issue_reason", "")),
-            confidence=conf,
-            min_confidence=rules.family_issue_min_confidence,
-        )
-        if valid_issue:
-            # Stage 2 dedicated confirmation: runs ONLY on the rare ~1-5% flagged photos (~1.5s each)
-            verify_res = vlm_backend.verify_family_issue(img_path, canonical_reason, item.subject_tag)
-            ok_v2, verified_reason = validate_verified_family_issue(
-                bool(verify_res.get("confirmed", False)),
-                str(verify_res.get("reason", canonical_reason)),
-                str(verify_res.get("evidence", "")),
-                issue_confidence=float(verify_res.get("issue_confidence", 0.0)),
-                subject_tag=item.subject_tag,
-                min_confidence=max(0.90, rules.family_issue_min_confidence),
+        if not item.is_screenshot:
+            valid_issue, canonical_reason = validate_visual_family_issue(
+                bool(result.get("is_family_issue", False)),
+                str(result.get("family_issue_reason", "")),
+                confidence=conf,
+                min_confidence=rules.family_issue_min_confidence,
             )
-            if ok_v2:
-                item.is_family_issue = True
-                tag = f"vlm:{verified_reason}"
-                if tag not in item.family_issue_reason:
-                    item.family_issue_reason = (
-                        f"{item.family_issue_reason};{tag}" if item.family_issue_reason else tag
-                    )
+            if valid_issue:
+                verify_res = vlm_backend.verify_family_issue(img_path, canonical_reason, item.subject_tag)
+                ok_v2, verified_reason = validate_verified_family_issue(
+                    bool(verify_res.get("confirmed", False)),
+                    str(verify_res.get("reason", canonical_reason)),
+                    str(verify_res.get("evidence", "")),
+                    issue_confidence=float(verify_res.get("issue_confidence", 0.0)),
+                    subject_tag=item.subject_tag,
+                    min_confidence=max(0.90, rules.family_issue_min_confidence),
+                )
+                if ok_v2:
+                    item.is_family_issue = True
+                    item.is_kept_media = True
+                    tag = f"vlm:{verified_reason}"
+                    if tag not in item.family_issue_reason:
+                        item.family_issue_reason = (
+                            f"{item.family_issue_reason};{tag}" if item.family_issue_reason else tag
+                        )
 
         item.vlm_confidence = conf
         item.vlm_status = "done"
-        if item.event_group_id and (item.subject_tag or item.place_hint):
+        if item.event_group_id and (item.subject_tag or item.place_hint) and not item.is_screenshot:
             last_by_group[item.event_group_id] = item
 
         if idx % chunk_size == 0 or idx == total:
@@ -701,25 +797,30 @@ def run_vlm_enrichment_stage(
             if on_progress:
                 on_progress(idx, total, item.relative_path)
 
-    # 1.5 Bidirectional temporal consistency pass across adjacent shots/videos in each event group
+    # 1.5 Bidirectional temporal consistency pass
     apply_temporal_consistency(items, child_term=rules.child_term)
 
-    # 2. Fast 3-image group landmark consensus (1 VLM call per event group whose GPS only gave a district)
+    # 2. Fast 3-image group landmark consensus
     event_groups: dict[str, list[MediaItem]] = defaultdict(list)
     for item in targets:
-        if item.event_group_id and not item.is_home and not item.is_custom_place and not item.vehicle_name:
+        if (
+            item.is_kept_media
+            and item.event_group_id
+            and not item.is_home
+            and not item.is_custom_place
+            and not item.vehicle_name
+            and not item.is_screenshot
+        ):
             event_groups[item.event_group_id].append(item)
 
     for _gid, members in sorted(event_groups.items()):
         if len(members) < 2:
             continue
         current_geo = next((m.geo_place_name for m in members if m.geo_place_name), "")
-        # Skip if Photon already gave a concrete landmark (like 裕隆城/公園/百貨/園區/樂園)
         if any(tok in current_geo for tok in ("城", "公園", "百貨", "園區", "樂園", "廣場", "館", "山", "湖", "寺")):
             continue
         if not current_geo:
             continue
-        # Pick up to 3 representative photos (prioritize those with place_hint/landmarks & high quality)
         ranked = sorted(
             [m for m in members if m.media_type == "photo"],
             key=lambda m: (0 if m.place_hint else 1, -m.cull_score, m.relative_path),
@@ -739,14 +840,15 @@ def run_vlm_enrichment_stage(
                     m.place_name = inferred
         release_memory()
 
-    # 3. Tier-3 Vehicle Group Voting (top 2-3 highest quality & largest vehicle box shots per cluster)
+    # 3. Tier-3 Two-Wheeler Group Voting & Vehicle Discovery update
     clusters: dict[str, list[MediaItem]] = defaultdict(list)
     for item in items:
         if item.vehicle_tier3_candidate and item.vehicle_cluster_id and item.vehicle_tier == 0:
             clusters[item.vehicle_cluster_id].append(item)
 
     known_garage = [v.name for v in rules.bike_garage]
-    for _cid, members in sorted(clusters.items()):
+    resolved_cluster_names: dict[str, str] = {}
+    for cid, members in sorted(clusters.items()):
         ranked = sorted(
             members,
             key=lambda m: (-(m.yolo_vehicle_area_ratio * 100.0 + m.cull_score), m.relative_path),
@@ -759,10 +861,25 @@ def run_vlm_enrichment_stage(
         if not rep_paths:
             continue
         identified = clean_vlm_text(vlm_backend.identify_vehicle_cluster(rep_paths, known_garage), max_len=40)
-        if identified and identified.lower() not in _EXCLUDE_VEHICLE_LABELS:
+        if identified and identified.lower() not in _EXCLUDE_VEHICLE_LABELS and "汽車" not in identified:
+            resolved_cluster_names[cid] = identified
             for m in members:
                 m.vehicle_name = identified
                 m.vehicle_tier = 3
         release_memory()
+
+    # Sync inferred bike model names back into vehicle_discovery.json for the Local UI roster
+    vdisc_path = working_dir / FILE_VEHICLE_DISCOVERY
+    if resolved_cluster_names and vdisc_path.exists():
+        try:
+            vdisc_list = read_json(vdisc_path)
+            if isinstance(vdisc_list, list):
+                for entry in vdisc_list:
+                    if isinstance(entry, dict) and entry.get("cluster_id") in resolved_cluster_names:
+                        if not entry.get("inferred_name"):
+                            entry["inferred_name"] = resolved_cluster_names[entry["cluster_id"]]
+                write_json_atomic(vdisc_path, vdisc_list)
+        except Exception:
+            pass
 
     return items, True

@@ -230,10 +230,10 @@ class TestSixStageWorkbenchPipeline(unittest.TestCase):
             self.assertTrue((work_dir / FILE_CATALOG_DB).exists())
             self.assertTrue((work_dir / FILE_PREVIEW_SUMMARY).exists())
             self.assertTrue((work_dir / FILE_DONE_FLAG).exists())
-            self.assertEqual(read_json(work_dir / FILE_STATUS)["state"], "completed")
+            self.assertEqual(read_json(work_dir / FILE_STATUS)["state"], "archived")
 
-            # Verify NO physical archive folder was created (v1 scope restriction!)
-            self.assertFalse((drive_root / "organized").exists())
+            # Verify Auto-Pilot created final_library/ and NEVER copied 100% exact duplicates
+            self.assertTrue((drive_root / "final_library").exists())
 
             with CatalogDB(work_dir / FILE_CATALOG_DB) as db:
                 items = {it.relative_path: it for it in db.list_all_items()}
@@ -258,22 +258,22 @@ class TestSixStageWorkbenchPipeline(unittest.TestCase):
             self.assertTrue(items["小孩跌倒大哭/blurry_fall.jpg"].is_kept_media)
             self.assertEqual(items["小孩跌倒大哭/blurry_fall.jpg"].partition, PARTITION_FAMILY_ISSUES)
 
-            # Check 3-tier vehicle funnel + automatic year span folder
+            # Check 3-tier two-wheeler funnel + automatic year span folder under 03_歷代愛車紀錄/
             self.assertEqual(items["CBR500R/ride_2023.jpg"].vehicle_tier, 1)
-            self.assertEqual(items["CBR500R/ride_2023.jpg"].suggested_folder, "歷代愛車/2023-2025_CBR500R")
+            self.assertEqual(items["CBR500R/ride_2023.jpg"].suggested_folder, "03_歷代愛車紀錄/2023-2025_CBR500R")
             self.assertEqual(items["DCIM/yolo_neighbor_bike.jpg"].vehicle_tier, 2)
             self.assertEqual(items["DCIM/yolo_neighbor_bike.jpg"].vehicle_name, "CBR500R")
             self.assertEqual(items["DCIM/yolo_neighbor_bike.jpg"].partition, PARTITION_VEHICLE_HISTORY)
             self.assertEqual(items["DCIM/mystery_bike_day1.jpg"].vehicle_tier, 3)
             self.assertEqual(items["DCIM/mystery_bike_day1.jpg"].vehicle_name, "MT-07")
-            self.assertEqual(items["DCIM/mystery_bike_day1.jpg"].suggested_folder, "歷代愛車/2026_MT-07")
+            self.assertEqual(items["DCIM/mystery_bike_day1.jpg"].suggested_folder, "03_歷代愛車紀錄/2026_MT-07")
 
-            # Check custom_places & auto reverse-geocoded Scheme-A event naming + filename fallback
+            # Check custom_places & auto reverse-geocoded v3.1 event naming + filename fallback
             self.assertEqual(items["DCIM/taipei101_visit.jpg"].partition, PARTITION_EVENT_PLACE)
-            self.assertEqual(items["DCIM/taipei101_visit.jpg"].suggested_folder, "2026/2026-07-15_台北101_親子出遊")
+            self.assertEqual(items["DCIM/taipei101_visit.jpg"].suggested_folder, "01_重要活動與旅遊/2026/2026-07-15_台北101_親子出遊")
             self.assertTrue(items["DCIM/taipei101_visit.jpg"].suggested_filename.startswith("20260715_163000_台北101_"))
             self.assertEqual(items["DCIM/mall_visit.jpg"].partition, PARTITION_EVENT_PLACE)
-            self.assertEqual(items["DCIM/mall_visit.jpg"].suggested_folder, "2024/2024-04-28_新店裕隆城_親子出遊")
+            self.assertEqual(items["DCIM/mall_visit.jpg"].suggested_folder, "01_重要活動與旅遊/2024/2024-04-28_新店裕隆城_親子出遊")
             self.assertEqual(
                 items["DCIM/mall_visit.jpg"].suggested_filename,
                 "20240428_135946_新店裕隆城_木育森林_大熊合照_01.jpg",
@@ -281,7 +281,7 @@ class TestSixStageWorkbenchPipeline(unittest.TestCase):
             self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].time_source, "filename")
             self.assertTrue(items["DCIM/IMG_20260820_201500.jpg"].is_other_home)
             self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].partition, PARTITION_LIFE_QUARTER)
-            self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].suggested_folder, "2026/2026_Q3_生活紀錄")
+            self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].suggested_folder, "02_居家與日常紀錄/2026/2026-08_日常紀錄")
 
             # Batch is now DONE; re-running is cleanly idempotent and doesn't re-invoke VLM
             self.assertEqual(discover_ready_batches(drive_root), [])

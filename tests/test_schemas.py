@@ -203,7 +203,7 @@ class TestCoreWorkbenchRules(unittest.TestCase):
                 ],
             )
             content = csv_path.read_text(encoding="utf-8-sig")
-            self.assertIn("季度生活紀錄", content)
+            self.assertIn("居家與日常紀錄", content)
             self.assertIn("2024_Q2_生活紀錄/20240428_公園_1.jpg", content)
 
     def test_v22_vocabulary_family_issue_guardrails_geocoder_and_audio(self) -> None:
@@ -507,11 +507,11 @@ class TestCoreWorkbenchRules(unittest.TestCase):
             run_rules_and_grouping_stage(items, root, root, rules, geocoder=geo)
             run_build_preview_plan_stage("b24", items, root, rules)
 
-            self.assertEqual(items[0].suggested_folder, "2022/2022-11-19_北投致遠公園_公園玩耍")
+            self.assertEqual(items[0].suggested_folder, "01_重要活動與旅遊/2022/2022-11-19_北投致遠公園_公園玩耍")
             self.assertIn("北投致遠公園", items[0].suggested_filename)
-            self.assertEqual(items[2].suggested_folder, "2022/2022_Q4_生活紀錄")
+            self.assertEqual(items[2].suggested_folder, "02_居家與日常紀錄/2022/2022-11_日常紀錄")
             self.assertIn("住家_1", items[2].suggested_filename)
-            self.assertEqual(items[3].suggested_folder, "2022/2022-11-19_士林大葉高島屋_親子遊玩")
+            self.assertEqual(items[3].suggested_folder, "01_重要活動與旅遊/2022/2022-11-19_士林大葉高島屋_親子遊玩")
             self.assertIn("士林大葉高島屋", items[3].suggested_filename)
 
 

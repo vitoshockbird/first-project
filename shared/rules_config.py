@@ -1,4 +1,4 @@
-"""Configurable rules for locations, vehicles, family issues, and thresholds."""
+"""Configurable rules for family members, two-wheeler garage, locations, screenshots, and thresholds (v3.1)."""
 
 from __future__ import annotations
 
@@ -30,38 +30,80 @@ class GeoPlace:
 
 @dataclass
 class VehicleProfile:
-    """Canonical vehicle model and folder/path aliases for Tier-1 matching."""
+    """Canonical two-wheeler (scooter / motorcycle) model and folder/path aliases."""
 
     name: str
     aliases: list[str] = field(default_factory=list)
+    cluster_ids: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> VehicleProfile:
         return cls(
             name=str(data["name"]),
             aliases=[str(a) for a in data.get("aliases", [])],
+            cluster_ids=[str(c) for c in data.get("cluster_ids", [])],
+        )
+
+
+@dataclass
+class PersonProfile:
+    """Named family member mapped from one or more discovered face clusters / Google Photos people tags."""
+
+    name: str  # e.g. "女兒", "老婆", "自己", "阿公"
+    cluster_ids: list[str] = field(default_factory=list)
+    google_people_aliases: list[str] = field(default_factory=list)
+    include_in_highlights: bool = True  # Generate 00_人物成長集錦/<name>/ NTFS hardlinks
+    solo_and_small_group_only: bool = False  # Optional filter to skip huge crowd shots
+    prototype_embeddings: list[list[float]] = field(default_factory=list)  # Multi-age face prototypes
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PersonProfile:
+        return cls(
+            name=str(data["name"]),
+            cluster_ids=[str(c) for c in data.get("cluster_ids", [])],
+            google_people_aliases=[str(a) for a in data.get("google_people_aliases", [])],
+            include_in_highlights=bool(data.get("include_in_highlights", True)),
+            solo_and_small_group_only=bool(data.get("solo_and_small_group_only", False)),
+            prototype_embeddings=[
+                [float(v) for v in emb]
+                for emb in data.get("prototype_embeddings", [])
+                if isinstance(emb, list)
+            ],
         )
 
 
 @dataclass
 class OrganizerRules:
-    """All domain rules and tunable thresholds shared between Local UI and Colab."""
+    """All domain rules and tunable thresholds shared between Local UI and Colab (v3.1)."""
 
-    # Section 1: Timezone normalization & unified vocabulary
+    # Section 0: Layout & Automation behavior
+    folder_layout_version: str = "v3"  # "v3" (01_~99_ numbered hierarchy) | "v2_legacy"
+    auto_archive_on_cloud: bool = True  # Auto-Pilot: materialize cloud output right after Colab S6
+    include_trash_bin_in_library: bool = True  # Put non-exact-dup culls into 99_待清理回收桶/
+    move_live_companions_to_trash: bool = True  # Put redundant <=3.5s Live Photo videos into 99_待清理回收桶/
+    live_photo_max_duration_sec: float = 3.6
+    prefer_7b_vlm_on_t4: bool = True  # Quality-first: run Qwen2.5-VL-7B 4-bit even on 15GB T4 GPUs
+
+    # Section 1: Timezone normalization, family roster & unified vocabulary
     local_timezone_offset_hours: float = 8.0
     child_term: str = "小孩"
+    face_match_cosine_threshold: float = 0.42
+    face_discovery_min_occurrences: int = 3
+    people_roster: list[PersonProfile] = field(default_factory=list)
 
-    # Section 2: Burst & quality culling
+    # Section 2: Burst, perceptual near-dedupe & quality culling
     burst_seconds: float = 4.0
     hash_diff_threshold: int = 8
     burst_anchor_max_diff: int = 12
+    near_dup_phash_max_diff: int = 6
     near_tie_margin: float = 5.0
     blur_score_min: float = 18.0
 
-    # Section 3: Location, home inference & event clustering
+    # Section 3: Location, home inference, monthly + micro-event clustering
     enable_other_home_inference: bool = True
     gap_hours_new_trip: float = 10.0
     min_group_size_for_folder_label: int = 3
+    home_micro_event_min_count: int = 3
     home_places: list[GeoPlace] = field(
         default_factory=lambda: [
             GeoPlace(
@@ -80,13 +122,15 @@ class OrganizerRules:
     )
     custom_places: list[GeoPlace] = field(default_factory=list)
 
-    # Section 4: 3-Tier vehicle identification
+    # Section 4: Two-Wheeler ONLY (Scooter + Motorcycle) high-turnover ownership funnel
+    two_wheeler_only: bool = True
     vehicle_conf_threshold: float = 0.35
-    vehicle_min_area_ratio: float = 0.04
+    vehicle_min_area_ratio: float = 0.045
     vehicle_neighbor_hours: float = 12.0
-    vehicle_tier3_window_days: int = 3
+    vehicle_tier3_window_days: int = 45  # Expanded ownership window for visual similarity clustering!
     vehicle_tier3_min_series: int = 3
     vehicle_tier3_min_days: int = 2
+    vehicle_visual_sim_threshold: float = 0.80  # DINOv2 / color-shape cosine similarity for same bike
     bike_garage: list[VehicleProfile] = field(
         default_factory=lambda: [
             VehicleProfile("CBR500R", ["cbr500r", "cbr500", "500r"]),
@@ -96,10 +140,19 @@ class OrganizerRules:
             VehicleProfile("Street Triple 675", ["street triple 675", "street triple", "triple 675", "st675"]),
             VehicleProfile("TVS RR310", ["tvs rr310", "rr310", "apache rr310"]),
             VehicleProfile("Leoncino 250", ["leoncino 250", "leoncino250", "leoncino"]),
+            # Common Taiwan scooters & geared bikes pre-seeded for instant folder/VLM matching
+            VehicleProfile("勁戰 Cygnus", ["勁戰", "cygnus", "cygnus gryphus", "六代戰", "五代戰", "四代戰"]),
+            VehicleProfile("SYM DRG", ["drg", "drgbt", "drg158"]),
+            VehicleProfile("SYM MMBCU", ["mmbcu", "曼巴"]),
+            VehicleProfile("SYM Jet SL", ["jet sl", "jetsl", "jet sr", "jets"]),
+            VehicleProfile("Kymco RTS/Racing", ["雷霆", "racing s", "krv", "roma gt", "rts"]),
+            VehicleProfile("Yamaha Force/SMAX", ["force 2.0", "force155", "smax", "augur", "nmax", "xmax", "tmax"]),
+            VehicleProfile("Gogoro", ["gogoro"]),
+            VehicleProfile("Vespa", ["vespa", "偉士牌"]),
         ]
     )
 
-    # Section 5: Family issues path keywords, visual confidence & MP4 audio scolding keywords
+    # Section 5: Family issues path keywords, visual confidence & video audio scolding keywords
     keywords_in_path: list[str] = field(
         default_factory=lambda: ["哭", "摔", "受傷", "跌倒", "撞到", "吵架", "衝突"]
     )
@@ -141,8 +194,14 @@ class OrganizerRules:
             "downloads",
             "screenshots",
             "screenshot",
+            "screen",
+            "螢幕截圖",
+            "截圖",
             "incoming",
             "working",
+            "takeout",
+            "google 相簿",
+            "google photos",
             "tmp",
             "temp",
             "backup",
@@ -169,13 +228,33 @@ class OrganizerRules:
     def from_dict(cls, data: dict[str, Any]) -> OrganizerRules:
         defaults = cls()
         return cls(
+            folder_layout_version=str(data.get("folder_layout_version", defaults.folder_layout_version)),
+            auto_archive_on_cloud=bool(data.get("auto_archive_on_cloud", defaults.auto_archive_on_cloud)),
+            include_trash_bin_in_library=bool(
+                data.get("include_trash_bin_in_library", defaults.include_trash_bin_in_library)
+            ),
+            move_live_companions_to_trash=bool(
+                data.get("move_live_companions_to_trash", defaults.move_live_companions_to_trash)
+            ),
+            live_photo_max_duration_sec=float(
+                data.get("live_photo_max_duration_sec", defaults.live_photo_max_duration_sec)
+            ),
+            prefer_7b_vlm_on_t4=bool(data.get("prefer_7b_vlm_on_t4", defaults.prefer_7b_vlm_on_t4)),
             local_timezone_offset_hours=float(
                 data.get("local_timezone_offset_hours", defaults.local_timezone_offset_hours)
             ),
             child_term=str(data.get("child_term", defaults.child_term)),
+            face_match_cosine_threshold=float(
+                data.get("face_match_cosine_threshold", defaults.face_match_cosine_threshold)
+            ),
+            face_discovery_min_occurrences=int(
+                data.get("face_discovery_min_occurrences", defaults.face_discovery_min_occurrences)
+            ),
+            people_roster=[PersonProfile.from_dict(p) for p in data.get("people_roster", [])],
             burst_seconds=float(data.get("burst_seconds", defaults.burst_seconds)),
             hash_diff_threshold=int(data.get("hash_diff_threshold", defaults.hash_diff_threshold)),
             burst_anchor_max_diff=int(data.get("burst_anchor_max_diff", defaults.burst_anchor_max_diff)),
+            near_dup_phash_max_diff=int(data.get("near_dup_phash_max_diff", defaults.near_dup_phash_max_diff)),
             near_tie_margin=float(data.get("near_tie_margin", defaults.near_tie_margin)),
             blur_score_min=float(data.get("blur_score_min", defaults.blur_score_min)),
             enable_other_home_inference=bool(
@@ -185,10 +264,15 @@ class OrganizerRules:
             min_group_size_for_folder_label=int(
                 data.get("min_group_size_for_folder_label", defaults.min_group_size_for_folder_label)
             ),
+            home_micro_event_min_count=int(
+                data.get("home_micro_event_min_count", defaults.home_micro_event_min_count)
+            ),
             home_places=[
-                GeoPlace.from_dict(p) for p in data.get("home_places", [asdict(x) for x in defaults.home_places])
+                GeoPlace.from_dict(p)
+                for p in data.get("home_places", [asdict(x) for x in defaults.home_places])
             ],
             custom_places=[GeoPlace.from_dict(p) for p in data.get("custom_places", [])],
+            two_wheeler_only=bool(data.get("two_wheeler_only", defaults.two_wheeler_only)),
             vehicle_conf_threshold=float(data.get("vehicle_conf_threshold", defaults.vehicle_conf_threshold)),
             vehicle_min_area_ratio=float(data.get("vehicle_min_area_ratio", defaults.vehicle_min_area_ratio)),
             vehicle_neighbor_hours=float(data.get("vehicle_neighbor_hours", defaults.vehicle_neighbor_hours)),
@@ -197,6 +281,9 @@ class OrganizerRules:
             ),
             vehicle_tier3_min_series=int(data.get("vehicle_tier3_min_series", defaults.vehicle_tier3_min_series)),
             vehicle_tier3_min_days=int(data.get("vehicle_tier3_min_days", defaults.vehicle_tier3_min_days)),
+            vehicle_visual_sim_threshold=float(
+                data.get("vehicle_visual_sim_threshold", defaults.vehicle_visual_sim_threshold)
+            ),
             bike_garage=[
                 VehicleProfile.from_dict(v)
                 for v in data.get("bike_garage", [asdict(x) for x in defaults.bike_garage])

@@ -1,4 +1,4 @@
-"""Local configuration loader/saver for the Family Album & MP4 Workbench."""
+"""Local configuration loader/saver for the Family Album & Google Photos Workbench (v3.1)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from shared.constants import (
     DEFAULT_DAILY_WARN_GB,
     DEFAULT_DRIVE_PROJECT_ROOT,
     DIR_ARCHIVE_LOGS,
+    DIR_CLOUD_INBOX,
     DIR_FINAL_LIBRARY,
     DIR_INCOMING,
     DIR_MODELS,
@@ -59,6 +60,12 @@ class LocalConfig:
     def remote_incoming(self, batch_id: str = "") -> str:
         base = f"{self.remote_root()}/{DIR_INCOMING}"
         return f"{base}/{batch_id}" if batch_id else base
+
+    def remote_cloud_inbox(self) -> str:
+        return f"{self.remote_root()}/{DIR_CLOUD_INBOX}"
+
+    def remote_drive_takeout(self) -> str:
+        return f"{self.rclone_remote}:Takeout"
 
     def remote_working(self, batch_id: str = "") -> str:
         base = f"{self.remote_root()}/{DIR_WORKING}"

@@ -1,4 +1,5 @@
-"""S1: File filtering, Metadata (EXIF / ffprobe / filename / mtime), GPS, MP4 frame sampling & grid thumbs."""
+"""S1: File filtering, Metadata (Takeout JSON / EXIF / ffprobe / filename / mtime), GPS,
+multi-format video frame sampling (.mp4/.mov/.m4v/.3gp/.mkv) & grid thumbs (v3.1)."""
 
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from shared.constants import (
     SUPPORTED_VIDEO_EXTENSIONS,
     is_android_trash_path,
 )
-from shared.schemas import MediaItem
+from shared.schemas import MediaItem, read_json
 
 try:
     import pillow_heif  # type: ignore
@@ -32,22 +33,44 @@ except Exception:
 
 ProgressCallback = Callable[[int, int, str], None]
 
+_TAG_MAKE = 271
 _TAG_MODEL = 272
+_TAG_SOFTWARE = 305
 _TAG_DATETIME = 306
 _TAG_EXIF_IFD = 34665
 _TAG_GPS_IFD = 34853
 _TAG_DATETIME_ORIGINAL = 36867
 _TAG_DATETIME_DIGITIZED = 36868
 
+# Matches Google Pixel UTC filenames: PXL_20240428_055456621.jpg
+_PXL_UTC_RE = re.compile(r"PXL[-_](19\d{2}|20\d{2})([01]\d)([0-3]\d)[-_]([0-2]\d)([0-5]\d)([0-5]\d)", re.IGNORECASE)
+
 # Matches YYYYMMDD_HHMMSS, YYYY-MM-DD HH-MM-SS, YYYYMMDD, YYYY-MM-DD
 _DT_PATTERNS = (
-    re.compile(r"(?<!\d)(19\d{2}|20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)[-_ T]?([0-2]\d)[-_:]?([0-5]\d)[-_:]?([0-5]\d)(?!\d)"),
+    re.compile(
+        r"(?<!\d)(19\d{2}|20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)[-_ T]?([0-2]\d)[-_:]?([0-5]\d)[-_:]?([0-5]\d)(?!\d)"
+    ),
     re.compile(r"(?<!\d)(19\d{2}|20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)(?!\d)"),
 )
 
+_SCREENSHOT_NAME_RE = re.compile(
+    r"(?:screenshot|screen[_-]?shot|screen[_-]?recording|螢幕截圖|螢幕擷取|截圖|擷取畫面)",
+    re.IGNORECASE,
+)
 
-def parse_datetime_from_text(text: str) -> str:
-    """Extract an ISO-8601 timestamp from a filename or folder name if present."""
+
+def parse_datetime_from_text(text: str, tz_offset_hours: float = 8.0) -> str:
+    """Extract an ISO-8601 local timestamp from a filename or folder name (auto-shifting Pixel PXL_ UTC!)."""
+    pxl_match = _PXL_UTC_RE.search(text)
+    if pxl_match:
+        parts = [int(g) for g in pxl_match.groups()]
+        try:
+            dt_utc = datetime(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], tzinfo=timezone.utc)
+            dt_loc = dt_utc.astimezone(timezone(timedelta(hours=tz_offset_hours))).replace(tzinfo=None)
+            return dt_loc.isoformat()
+        except ValueError:
+            pass
+
     for idx, pattern in enumerate(_DT_PATTERNS):
         match = pattern.search(text)
         if not match:
@@ -62,6 +85,26 @@ def parse_datetime_from_text(text: str) -> str:
         except ValueError:
             continue
     return ""
+
+
+def detect_filename_or_meta_screenshot(relative_path: str, camera_model: str, width: int, height: int) -> bool:
+    """Heuristic Pass-1 check for mobile/desktop screenshots."""
+    low_path = relative_path.lower()
+    if _SCREENSHOT_NAME_RE.search(low_path):
+        return True
+    parts = [p.lower() for p in Path(relative_path).parts[:-1]]
+    if any(p in {"screenshots", "screenshot", "螢幕截圖", "截圖"} for p in parts):
+        return True
+
+    # PNG with zero camera model matching exact common phone/desktop screen aspect ratios
+    ext = Path(relative_path).suffix.lower()
+    if ext == ".png" and not camera_model.strip() and width > 0 and height > 0:
+        long_side = max(width, height)
+        short_side = min(width, height)
+        ratio = long_side / max(1, short_side)
+        if short_side >= 720 and (1.75 <= ratio <= 2.35 or abs(ratio - 16 / 10) < 0.03 or abs(ratio - 4 / 3) < 0.02):
+            return True
+    return False
 
 
 def _parse_exif_datetime(raw: str) -> str:
@@ -88,18 +131,23 @@ def _dms_to_decimal(dms: Any, ref: str) -> float | None:
         dec = _ratio_to_float(dms[0]) + _ratio_to_float(dms[1]) / 60.0 + _ratio_to_float(dms[2]) / 3600.0
         if ref.upper() in {"S", "W"}:
             dec = -dec
+        if abs(dec) < 1e-6:
+            return None
         return round(dec, 6)
     except Exception:
         return None
 
 
 def _parse_iso6709(location: str) -> tuple[float | None, float | None]:
-    """Parse QuickTime/MP4 ISO6709 string like '+25.1140+121.5282+010.0/'."""
+    """Parse QuickTime/MP4/MOV ISO6709 string like '+25.1140+121.5282+010.0/'."""
     match = re.match(r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)", location.strip())
     if not match:
         return None, None
     try:
-        return round(float(match.group(1)), 6), round(float(match.group(2)), 6)
+        lat, lon = round(float(match.group(1)), 6), round(float(match.group(2)), 6)
+        if abs(lat) < 1e-5 and abs(lon) < 1e-5:
+            return None, None
+        return lat, lon
     except ValueError:
         return None, None
 
@@ -115,6 +163,10 @@ def extract_photo_exif(file_path: Path) -> tuple[str, str, float | None, float |
                 return "", "", None, None, width, height
 
             camera = str(exif.get(_TAG_MODEL, "")).strip().replace("\x00", "")
+            software = str(exif.get(_TAG_SOFTWARE, "")).strip().replace("\x00", "").lower()
+            if "screenshot" in software and not camera:
+                camera = "__screenshot__"
+
             raw_dt = ""
             try:
                 exif_ifd = exif.get_ifd(_TAG_EXIF_IFD)
@@ -147,25 +199,27 @@ def extract_photo_exif(file_path: Path) -> tuple[str, str, float | None, float |
 
 
 def convert_utc_iso_to_local_naive(raw_ct: str, tz_offset_hours: float = 8.0) -> str:
-    """Convert an ISO-8601 timestamp (typically UTC 'Z' from MP4 ffprobe) to local naive time."""
+    """Convert an ISO-8601 timestamp (UTC 'Z' or QuickTime explicit offset like '+0800') to local naive time."""
     cleaned = str(raw_ct).strip()
     if not cleaned:
         return ""
+    # Handle Apple QuickTime '+0800' without colon -> '+08:00'
+    cleaned_norm = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", cleaned.replace("Z", "+00:00"))
     try:
-        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(cleaned_norm)
         if dt.tzinfo is not None:
             target_tz = timezone(timedelta(hours=tz_offset_hours))
             dt = dt.astimezone(target_tz).replace(tzinfo=None)
         return dt.isoformat(timespec="seconds")
     except ValueError:
-        return parse_datetime_from_text(cleaned)
+        return parse_datetime_from_text(cleaned, tz_offset_hours=tz_offset_hours)
 
 
 def extract_mp4_metadata(
     file_path: Path,
     tz_offset_hours: float = 8.0,
 ) -> tuple[str, float | None, float | None, int, int, float]:
-    """Use ffprobe (when available) to extract (creation_time_local, lat, lon, width, height, duration)."""
+    """Use ffprobe to extract (creation_time_local, lat, lon, width, height, duration) for MP4/MOV/M4V/MKV/3GP."""
     if not shutil.which("ffprobe"):
         return "", None, None, 0, 0, 0.0
     try:
@@ -183,13 +237,15 @@ def extract_mp4_metadata(
             capture_output=True,
             text=True,
             check=False,
-            timeout=20,
+            timeout=25,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return "", None, None, 0, 0, 0.0
         data = json.loads(proc.stdout)
         fmt = data.get("format", {})
         tags = fmt.get("tags", {}) or {}
+        # Lowercase tag lookup so QuickTime / Android variations all match
+        tags_ci = {str(k).lower(): v for k, v in tags.items()}
         duration = float(fmt.get("duration", 0.0) or 0.0)
 
         width, height = 0, 0
@@ -197,17 +253,32 @@ def extract_mp4_metadata(
             if st.get("codec_type") == "video":
                 width = int(st.get("width", 0) or 0)
                 height = int(st.get("height", 0) or 0)
+                if duration <= 0.0 and st.get("duration"):
+                    try:
+                        duration = float(st["duration"])
+                    except Exception:
+                        pass
                 break
 
         taken_at = ""
-        raw_ct = tags.get("creation_time") or tags.get("com.apple.quicktime.creationdate") or ""
+        # Prefer Apple QuickTime creationdate (preserves local camera timezone) before generic UTC creation_time
+        raw_ct = (
+            tags_ci.get("com.apple.quicktime.creationdate")
+            or tags_ci.get("creation_time")
+            or ""
+        )
         if raw_ct:
             taken_at = convert_utc_iso_to_local_naive(str(raw_ct), tz_offset_hours=tz_offset_hours)
 
         lat, lon = None, None
-        for key in ("com.apple.quicktime.location.ISO6709", "location", "location-eng"):
-            if key in tags:
-                lat, lon = _parse_iso6709(str(tags[key]))
+        for key in (
+            "com.apple.quicktime.location.iso6709",
+            "location",
+            "location-eng",
+            "com.android.capture.location",
+        ):
+            if key in tags_ci:
+                lat, lon = _parse_iso6709(str(tags_ci[key]))
                 if lat is not None:
                     break
         return taken_at, lat, lon, width, height, round(duration, 2)
@@ -241,7 +312,6 @@ def _score_frame_representativeness(frame: Image.Image) -> float:
         edges = edges.crop((2, 2, edges.width - 2, edges.height - 2))
     sharp = ImageStat.Stat(edges).stddev[0]
     mean_luma = ImageStat.Stat(small).mean[0]
-    # Penalize nearly black or blown-out fade-in/fade-out frames
     exposure_pen = 0.0
     if mean_luma < 25.0:
         exposure_pen = (25.0 - mean_luma) * 1.5
@@ -256,13 +326,13 @@ def extract_mp4_contact_sheet(
     grid_thumb_path: Path,
     contact_sheet_path: Path,
 ) -> tuple[bool, bool]:
-    """Sample 5 frames across the MP4 (12%, 32%, 52%, 72%, 90%), pick the sharpest
-    representative frame as grid_thumb, and stitch 4 key frames into a 2x2 contact sheet.
+    """Sample frames dynamically across the video (up to 7 frames on long videos), pick sharpest
+    cover frame as grid_thumb, and stitch 4 representative frames into a crisp 2x2 contact sheet.
     """
     if not shutil.which("ffmpeg"):
         return False, False
-    ratios = (0.12, 0.32, 0.52, 0.72, 0.90)
     dur = duration_sec if duration_sec > 0.5 else 4.0
+    ratios = (0.08, 0.22, 0.38, 0.54, 0.70, 0.84, 0.94) if dur >= 20.0 else (0.12, 0.32, 0.52, 0.72, 0.90)
     frames: list[Image.Image] = []
     tmp_dir = contact_sheet_path.parent / f".frames_{contact_sheet_path.stem}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -286,7 +356,7 @@ def extract_mp4_contact_sheet(
                 ],
                 capture_output=True,
                 check=False,
-                timeout=15,
+                timeout=18,
             )
             if out_jpg.exists():
                 with Image.open(out_jpg) as im:
@@ -294,17 +364,15 @@ def extract_mp4_contact_sheet(
         if not frames:
             return False, False
 
-        # Pick the sharpest, best-exposed representative frame as the grid cover thumbnail
         best_frame = max(frames, key=_score_frame_representativeness)
         save_resized_thumb(best_frame, grid_thumb_path, max_side=256, quality=80)
 
-        # Pick 4 evenly distributed frames (ensuring best_frame is included) for the 2x2 contact sheet
         if len(frames) >= 5:
-            sheet_frames = [frames[0], best_frame, frames[3], frames[4]]
+            mid_idx = len(frames) // 2
+            sheet_frames = [frames[0], best_frame, frames[mid_idx], frames[-1]]
         else:
             sheet_frames = frames[:4]
 
-        # Build 2x2 contact sheet (each tile 448x336 -> 896x672 total) for VLM + UI preview
         tile_w, tile_h = 448, 336
         sheet = Image.new("RGB", (tile_w * 2, tile_h * 2), (24, 24, 24))
         positions = ((0, 0), (tile_w, 0), (0, tile_h), (tile_w, tile_h))
@@ -329,20 +397,21 @@ def resolve_taken_at(
     meta_dt: str,
     meta_source: str,
     mtime_iso: str,
+    tz_offset_hours: float = 8.0,
 ) -> tuple[str, str]:
-    """Apply strict taken_at priority: EXIF/mp4_meta -> filename -> parent folder -> mtime."""
+    """Apply strict taken_at priority: Takeout JSON -> EXIF/video_meta -> filename -> parent folder -> mtime."""
     if meta_dt:
         return meta_dt, meta_source
 
     p = Path(relative_path)
-    from_name = parse_datetime_from_text(p.stem)
+    from_name = parse_datetime_from_text(p.stem, tz_offset_hours=tz_offset_hours)
     if from_name:
         return from_name, "filename"
 
     for parent in p.parents:
         if str(parent) in ("", "."):
             continue
-        from_folder = parse_datetime_from_text(parent.name)
+        from_folder = parse_datetime_from_text(parent.name, tz_offset_hours=tz_offset_hours)
         if from_folder:
             return from_folder, "folder"
 
@@ -350,7 +419,7 @@ def resolve_taken_at(
         try:
             dt = datetime.fromisoformat(mtime_iso)
             if dt.tzinfo is not None:
-                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+                dt = dt.astimezone(timezone(timedelta(hours=tz_offset_hours))).replace(tzinfo=None)
             return dt.isoformat(timespec="seconds"), "mtime"
         except ValueError:
             return mtime_iso, "mtime"
@@ -365,10 +434,20 @@ def run_scan_metadata_stage(
     tz_offset_hours: float = 8.0,
     on_progress: ProgressCallback | None = None,
 ) -> list[MediaItem]:
-    """Filter out Android trash, extract EXIF/MP4 metadata, GPS, and generate grid thumbs."""
-    # Filter out any Android trash paths defensively
+    """Filter trash, merge optional Google Takeout sidecar metadata, extract EXIF/video metadata, and build thumbs."""
     clean_items = [it for it in items if not is_android_trash_path(it.relative_path)]
     total = len(clean_items)
+
+    # Check if batch was created by Google Takeout ingestor with stitched sidecar metadata
+    sidecars_path = photos_root.parent / "takeout_sidecars.json"
+    sidecars_map: dict[str, dict[str, Any]] = {}
+    if sidecars_path.exists():
+        try:
+            loaded = read_json(sidecars_path)
+            if isinstance(loaded, dict):
+                sidecars_map = loaded
+        except Exception:
+            sidecars_map = {}
 
     for idx, item in enumerate(clean_items, start=1):
         if item.s1_done:
@@ -389,20 +468,37 @@ def run_scan_metadata_stage(
                 .isoformat()
             )
 
+        sc = sidecars_map.get(item.relative_path) or {}
+        if sc:
+            item.source_branch = "google_takeout"
+            item.is_favorited = bool(sc.get("favorited", False))
+            people_list = [str(p) for p in sc.get("people", []) if p]
+            if people_list:
+                item.takeout_people_json = json.dumps(people_list, ensure_ascii=False)
+
         stem = _thumb_stem(item.relative_path)
         grid_rel = f"{DIR_THUMBS_GRID}/{stem}.jpg"
         grid_abs = working_dir / grid_rel
 
         if item.media_type == "photo":
             exif_dt, camera, lat, lon, w, h = extract_photo_exif(file_path)
+            if camera == "__screenshot__":
+                item.is_screenshot = True
+                camera = ""
             item.camera_model = camera
-            item.lat = lat
-            item.lon = lon
+            item.lat = sc.get("lat") if sc.get("lat") is not None else lat
+            item.lon = sc.get("lon") if sc.get("lon") is not None else lon
             item.width = w
             item.height = h
-            item.taken_at, item.time_source = resolve_taken_at(
-                item.relative_path, exif_dt, "exif", item.mtime_iso
-            )
+            if sc.get("taken_at_local"):
+                item.taken_at, item.time_source = str(sc["taken_at_local"]), "takeout_json"
+            else:
+                item.taken_at, item.time_source = resolve_taken_at(
+                    item.relative_path, exif_dt, "exif", item.mtime_iso, tz_offset_hours=tz_offset_hours
+                )
+            if detect_filename_or_meta_screenshot(item.relative_path, item.camera_model, w, h):
+                item.is_screenshot = True
+
             if not grid_abs.exists():
                 try:
                     with Image.open(file_path) as im:
@@ -415,14 +511,20 @@ def run_scan_metadata_stage(
                 item.grid_thumb_rel = grid_rel
         else:
             mp4_dt, lat, lon, w, h, dur = extract_mp4_metadata(file_path, tz_offset_hours=tz_offset_hours)
-            item.lat = lat
-            item.lon = lon
+            item.lat = sc.get("lat") if sc.get("lat") is not None else lat
+            item.lon = sc.get("lon") if sc.get("lon") is not None else lon
             item.width = w
             item.height = h
             item.duration_sec = dur
-            item.taken_at, item.time_source = resolve_taken_at(
-                item.relative_path, mp4_dt, "mp4_meta", item.mtime_iso
-            )
+            if sc.get("taken_at_local"):
+                item.taken_at, item.time_source = str(sc["taken_at_local"]), "takeout_json"
+            else:
+                item.taken_at, item.time_source = resolve_taken_at(
+                    item.relative_path, mp4_dt, "mp4_meta", item.mtime_iso, tz_offset_hours=tz_offset_hours
+                )
+            if detect_filename_or_meta_screenshot(item.relative_path, "", w, h):
+                item.is_screenshot = True
+
             sheet_rel = f"{DIR_THUMBS_COMPARE}/{stem}_sheet.jpg"
             sheet_abs = working_dir / sheet_rel
             ok_grid, ok_sheet = extract_mp4_contact_sheet(file_path, dur, grid_abs, sheet_abs)
