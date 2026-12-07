@@ -898,7 +898,11 @@ class PhotoOrganizerWorkbench:
             out = self.sync_client.download_final_library(dest, enforce_daily_cap=True)
             self.set_live_status("run", "正在建立 00_人物成長集錦 硬連結（不佔額外硬碟空間）...", progress_pct=88)
             rules = load_rules(Path(self.config.rules_config_path))
-            hl_stats = rebuild_people_highlight_hardlinks(out, rules=rules)
+            hl_stats = rebuild_people_highlight_hardlinks(
+                out,
+                rules=rules,
+                review_cache_root=Path(self.config.local_review_cache_root),
+            )
             total_hl = hl_stats.pop("_total_links", 0)
             member_summary = "、".join(f"{k} {v} 筆" for k, v in hl_stats.items()) or "尚未設定成員名冊"
             done_msg = f"下載完成：{out}（人物集錦共連結 {total_hl} 筆：{member_summary}）"
@@ -1203,7 +1207,27 @@ class PhotoOrganizerWorkbench:
                 self.review_by_path = {r["relative_path"]: r for r in self.review_records}
 
             dlg.destroy()
-            self.set_live_status("done", f"已儲存點名設定（共 {len(rules.people_roster)} 位家庭成員），正在背景同步至雲端", progress_pct=100)
+
+            # Immediately update any already-downloaded local final_library & build 00_人物成長集錦 hardlinks!
+            local_lib = Path(self.final_dest_var.get().strip() or self.config.local_final_download_root)
+            hl_note = ""
+            if local_lib.exists():
+                try:
+                    hl_stats = rebuild_people_highlight_hardlinks(
+                        local_lib,
+                        rules=rules,
+                        review_cache_root=Path(self.config.local_review_cache_root),
+                    )
+                    total_hl = hl_stats.pop("_total_links", 0)
+                    if total_hl > 0:
+                        m_txt = "、".join(f"{k} {v} 筆" for k, v in hl_stats.items())
+                        hl_note = f"｜本機人物集錦已同步建立 {total_hl} 筆（{m_txt}）"
+                except Exception as exc:
+                    self.add_activity(f"更新本機硬連結失敗：{exc}", level="err")
+
+            done_txt = f"已儲存點名設定（共 {len(rules.people_roster)} 位家庭成員）{hl_note}"
+            self.set_live_status("done", done_txt, progress_pct=100)
+            self.add_activity(done_txt, level="ok")
             self._run_in_background(
                 "同步點名設定",
                 lambda: self.sync_client.upload_rosters_and_rules(
