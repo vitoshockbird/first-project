@@ -5,12 +5,15 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import threading
 from typing import Callable
+
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 from local.archiver import build_archive_plan, write_archive_log_csv
 from local.config import LocalConfig
@@ -85,6 +88,7 @@ class RcloneSyncClient:
         self.config = config
         self.tracker = tracker
         self.log_cb = log_cb or (lambda _msg: None)
+        self._finished_status_cache: dict[str, dict] = {}
 
     def _log(self, message: str) -> None:
         self.log_cb(message)
@@ -112,7 +116,14 @@ class RcloneSyncClient:
         if not resolved:
             return False, f"找不到 rclone 執行檔（{self.config.rclone_executable}），請先安裝並設定 rclone remote。"
         try:
-            proc = subprocess.run([resolved, "version"], capture_output=True, text=True, check=False, timeout=10)
+            proc = subprocess.run(
+                [resolved, "version"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                creationflags=_NO_WINDOW_FLAGS,
+            )
             first_line = (proc.stdout or proc.stderr).splitlines()[0] if (proc.stdout or proc.stderr) else ""
             return proc.returncode == 0, first_line
         except Exception as exc:
@@ -169,6 +180,7 @@ class RcloneSyncClient:
             text=True,
             encoding="utf-8",
             errors="replace",
+            creationflags=_NO_WINDOW_FLAGS,
         )
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -187,6 +199,7 @@ class RcloneSyncClient:
                 errors="replace",
                 check=False,
                 timeout=timeout,
+                creationflags=_NO_WINDOW_FLAGS,
             )
         except subprocess.TimeoutExpired:
             self._log(f"[逾時] 指令執行超過 {timeout} 秒，略過此次查詢：{' '.join(cmd)}")
@@ -395,11 +408,14 @@ class RcloneSyncClient:
             has_done = f"{batch_id}/{FILE_DONE_FLAG}" in working_files
             has_archived = f"{batch_id}/{FILE_ARCHIVED_FLAG}" in working_files
             has_status = f"{batch_id}/{FILE_STATUS}" in working_files
-            status_raw = (
-                self._read_remote_json(f"{self.config.remote_working(batch_id)}/{FILE_STATUS}")
-                if has_status
-                else None
-            )
+            if has_status and (has_done or has_archived) and batch_id in self._finished_status_cache:
+                status_raw = self._finished_status_cache[batch_id]
+            elif has_status:
+                status_raw = self._read_remote_json(f"{self.config.remote_working(batch_id)}/{FILE_STATUS}")
+                if status_raw and (has_done or has_archived):
+                    self._finished_status_cache[batch_id] = status_raw
+            else:
+                status_raw = None
             if status_raw:
                 st = BatchStatus.from_dict(status_raw)
                 results.append(
