@@ -798,6 +798,16 @@ class PhotoOrganizerWorkbench:
                 joined = "、".join(newly_finished)
                 self.set_live_status("done", f"雲端分類已完成：{joined}，可直接點下方「下載至本機」", progress_pct=100)
                 self.add_activity(f"完工通知：批次 {joined} 已完成雲端分類歸檔！", level="ok")
+            elif batches and batches[0].state == "pending_gpu":
+                b0 = batches[0]
+                self.set_live_status(
+                    "err",
+                    f"暫停於等待 GPU：{b0.batch_id}（人臉與定位已完成！請確認 Colab 連接 GPU 後按「全部執行」接力完成）",
+                    progress_pct=65,
+                )
+            elif batches and batches[0].state == "failed":
+                b0 = batches[0]
+                self.set_live_status("err", f"雲端批次失敗：{b0.batch_id}（{b0.notes or '請查看 Colab 輸出'}）", progress_pct=0)
             elif not silent:
                 self.set_live_status("done", f"雲端狀態更新完成（目前共 {len(batches)} 個批次）", progress_pct=100)
 
