@@ -21,10 +21,11 @@ DIR_THUMBS_COMPARE = "thumbs/compare"
 DIR_THUMBS_FACES = "thumbs/faces"
 DIR_THUMBS_VEHICLES = "thumbs/vehicles"
 
-# Top-level v3.1 human-intuitive folder taxonomy (sorted cleanly in Windows Explorer)
-FOLDER_PEOPLE_HIGHLIGHTS = "00_人物成長集錦"
+# Top-level v3.2 Zero-Duplication human-intuitive folder taxonomy (Option A: Events intact + Daily split by member)
+FOLDER_PEOPLE_HIGHLIGHTS = "00_人物成長集錦"  # Legacy hardlink dir (auto-cleaned to prevent duplicate files)
 FOLDER_EVENTS = "01_重要活動與旅遊"
-FOLDER_DAILY = "02_居家與日常紀錄"
+FOLDER_DAILY = "02_家人日常集錦"
+FOLDER_DAILY_GROUP_SUBDIR = "家人合照與生活"
 FOLDER_VEHICLES = "03_歷代愛車紀錄"
 FOLDER_SCREENSHOTS = "04_資訊截圖與單據"
 FOLDER_FAMILY_ISSUES = "05_家庭特別紀錄"
@@ -101,7 +102,7 @@ PARTITION_EXACT_DUPLICATE = "exact_duplicate"
 
 PARTITION_LABELS_ZH = {
     PARTITION_EVENT_PLACE: "重要活動與旅遊",
-    PARTITION_LIFE_QUARTER: "居家與日常紀錄",
+    PARTITION_LIFE_QUARTER: "家人日常集錦",
     PARTITION_VEHICLE_HISTORY: "歷代愛車紀錄(二輪)",
     PARTITION_SCREENSHOT_DOC: "資訊截圖與單據",
     PARTITION_FAMILY_ISSUES: "家庭特別紀錄",

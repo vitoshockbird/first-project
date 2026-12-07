@@ -318,9 +318,9 @@ class TestV31DualTrackAndRoster(unittest.TestCase):
             self.assertEqual(items1["DCIM/bday1.MOV"].partition, PARTITION_LIVE_COMPANION)
             self.assertEqual(items1["DCIM/IMG_5001.MOV"].partition, PARTITION_EVENT_PLACE)
             self.assertIn("01_重要活動與旅遊/2026/2026-05-10_住家_慶生派對", items1["DCIM/IMG_5001.MOV"].suggested_folder)
-            # - Home Lego micro-event (>=3 shots) got its own sub-folder under 02_居家與日常紀錄/2026/2026-03_日常紀錄/03-15_...
+            # - Before roster naming, daily Lego photos live in 02_家人日常集錦/家人合照與生活/2026
             self.assertEqual(items1["DCIM/lego_1.jpg"].partition, PARTITION_LIFE_QUARTER)
-            self.assertIn("02_居家與日常紀錄/2026/2026-03_日常紀錄/03-15_", items1["DCIM/lego_1.jpg"].suggested_folder)
+            self.assertEqual(items1["DCIM/lego_1.jpg"].suggested_folder, "02_家人日常集錦/家人合照與生活/2026")
 
             # Verify Face Discovery found FACE_001 (Daughter, 5 occurrences) and FACE_002 (Mom, 2 occurrences)
             disc1 = json.loads((work1 / FILE_FACE_DISCOVERY).read_text(encoding="utf-8"))
@@ -350,6 +350,8 @@ class TestV31DualTrackAndRoster(unittest.TestCase):
 
             self.assertIn("女兒與老婆", updated1["DCIM/bday1.jpg"].suggested_filename)
             self.assertIn("女兒拼樂高積木", updated1["DCIM/lego_1.jpg"].suggested_filename)
+            # After naming 女兒, solo daily Lego shots route directly into 02_家人日常集錦/女兒/2026!
+            self.assertEqual(updated1["DCIM/lego_1.jpg"].suggested_folder, "02_家人日常集錦/女兒/2026")
 
             # --- Now Simulate Branch B: Google Photos Takeout `.zip` for Date Range `2026-01` .. `2026-09` ---
             cloud_inbox = drive_root / DIR_CLOUD_INBOX
@@ -447,19 +449,22 @@ class TestV31DualTrackAndRoster(unittest.TestCase):
 
                 run_cloud_auto_archive_stage(drive_root, "20261001_gphotos_202601_202609", db2, inc2 / "photos", work2, rules)
 
-            # --- Simulate Step 4: Download `final_library/` to `clean_local_lib` & Build NTFS Hardlinks! ---
+            # --- Simulate Step 4: Download `final_library/` to `clean_local_lib` & Enforce Zero-Duplication Option A! ---
             shutil.copytree(drive_root / DIR_FINAL_LIBRARY, clean_local_lib)
+            # Even if a legacy 00_人物成長集錦 folder existed, Option A sync removes it completely!
+            (clean_local_lib / FOLDER_PEOPLE_HIGHLIGHTS / "女兒").mkdir(parents=True, exist_ok=True)
             hl_counts = rebuild_people_highlight_hardlinks(clean_local_lib, rules=rules)
             self.assertGreaterEqual(hl_counts.get("女兒", 0), 6)  # 5 from Batch 1 + 1 from Batch 2!
             self.assertEqual(hl_counts.get("老婆", 0), 2)
             self.assertEqual(hl_counts.get("自己", 0), 1)
+            self.assertEqual(hl_counts.get("_total_links", -1), 0)
+            self.assertFalse((clean_local_lib / FOLDER_PEOPLE_HIGHLIGHTS).exists())
 
-            # Prove Windows NTFS Hardlink shares exact physical inode (`st_ino`) and `st_nlink >= 2`!
-            daughter_links = list((clean_local_lib / FOLDER_PEOPLE_HIGHLIGHTS / "女兒").rglob("*.jpg"))
-            self.assertGreaterEqual(len(daughter_links), 6)
-            sample_hl = daughter_links[0]
-            st_hl = os.stat(sample_hl)
-            self.assertGreaterEqual(st_hl.st_nlink, 2)
+            # Prove Option A single-home routing: solo daily Lego photos exist ONLY once under 02_家人日常集錦/女兒/2026/
+            daughter_daily = list((clean_local_lib / "02_家人日常集錦" / "女兒" / "2026").glob("*.jpg"))
+            self.assertEqual(len(daughter_daily), 3)
+            for p_solo in daughter_daily:
+                self.assertEqual(os.stat(p_solo).st_nlink, 1)  # Zero duplicate hardlinks!
 
             # Verify Pre-Delete SHA-256 Safety Audit gives 100% GREEN LIGHT on `old_local_src`
             # (even though `bday1_copy.jpg` was 100% exact_duplicate and NOT downloaded twice!)
@@ -475,10 +480,116 @@ class TestV31DualTrackAndRoster(unittest.TestCase):
             self.assertFalse(audit_red.is_safe_to_delete)
             self.assertEqual(audit_red.missing_relative_paths, ["DCIM/brand_new_unbacked_up.jpg"])
 
-            # Delete `old_local_src` completely and prove `00_人物成長集錦/女兒` hardlinks remain 100% readable!
+            # Delete `old_local_src` completely and prove `02_家人日常集錦/女兒/2026` photos remain 100% readable!
             shutil.rmtree(old_local_src)
-            with Image.open(sample_hl) as verify_im:
+            with Image.open(daughter_daily[0]) as verify_im:
                 self.assertGreater(verify_im.width, 100)
+
+    def test_v32_four_real_venues_and_clean_no_hms_filenames(self) -> None:
+        """Verify all 4 real-world landmark & filename refinements requested by user on TEST_NEW6 scenarios."""
+        from colab.stages.geocoder import _format_photon_response
+
+        # 1. Major institutions beat adjacent minor pavilions/gardens/tow-lots in Photon ranking
+        npm_photon = {
+            "features": [
+                {"geometry": {"coordinates": [121.5483, 25.1022]}, "properties": {"osm_key": "leisure", "osm_value": "garden", "name": "後樂園", "district": "士林區", "city": "臺北市"}},
+                {"geometry": {"coordinates": [121.5485, 25.1025]}, "properties": {"osm_key": "building", "osm_value": "public", "name": "國立故宮博物院正館", "district": "士林區", "city": "臺北市"}},
+            ]
+        }
+        self.assertEqual(_format_photon_response(npm_photon, 25.1023, 121.548256)[0], "故宮博物院")
+
+        tfam_photon = {
+            "features": [
+                {"geometry": {"coordinates": [121.5244, 25.0728]}, "properties": {"osm_key": "tourism", "osm_value": "attraction", "name": "台北故事館", "district": "中山區", "city": "臺北市"}},
+                {"geometry": {"coordinates": [121.5247, 25.0725]}, "properties": {"osm_key": "tourism", "osm_value": "museum", "name": "臺北市立美術館", "district": "中山區", "city": "臺北市"}},
+            ]
+        }
+        self.assertEqual(_format_photon_response(tfam_photon, 25.072569, 121.524333)[0], "台北美術館")
+
+        ntm_photon = {
+            "features": [
+                {"geometry": {"coordinates": [121.5150, 25.0430]}, "properties": {"osm_key": "tourism", "osm_value": "attraction", "name": "黃氏節孝坊", "district": "中正區", "city": "臺北市"}},
+                {"geometry": {"coordinates": [121.5150, 25.0428]}, "properties": {"osm_key": "tourism", "osm_value": "museum", "name": "國立臺灣博物館", "district": "中正區", "city": "臺北市"}},
+            ]
+        }
+        self.assertEqual(_format_photon_response(ntm_photon, 25.043197, 121.515161)[0], "台灣博物館")
+
+        tel_photon = {
+            "features": [
+                {"geometry": {"coordinates": [121.0214, 24.7680]}, "properties": {"osm_key": "amenity", "osm_value": "bicycle_rental", "name": "(竹科)園區拖吊場", "district": "科園里", "city": "新竹市"}},
+                {"geometry": {"coordinates": [121.0215, 24.7681]}, "properties": {"osm_key": "building", "osm_value": "industrial", "name": "東京威力科創", "district": "科園里", "city": "新竹市"}},
+            ]
+        }
+        self.assertEqual(_format_photon_response(tel_photon, 24.768053, 121.021464)[0], "新竹東京威力")
+
+        # 2. HHMMSS-free concise filenames with role-aware person injection & generic subzone removal
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = OrganizerRules(
+                people_roster=[
+                    PersonProfile(name="菲", cluster_ids=["FACE_003"], include_in_highlights=True),
+                    PersonProfile(name="騰", cluster_ids=["FACE_004"], include_in_highlights=True),
+                    PersonProfile(name="Vito", cluster_ids=["FACE_011"], include_in_highlights=True),
+                ]
+            )
+            sample_items = [
+                MediaItem(
+                    relative_path="tfam.jpg",
+                    orig_name="tfam.jpg",
+                    taken_at="2024-05-18T15:30:46",
+                    event_group_id="E_TFAM",
+                    geo_place_name="台北美術館",
+                    place_name="台北美術館",
+                    place_hint="兒童遊戲區",
+                    subject_tag="爸爸抱小孩",
+                    person_names_json='["菲", "Vito"]',
+                    is_kept_media=True,
+                    is_best_in_burst=1,
+                ),
+                MediaItem(
+                    relative_path="npm.jpg",
+                    orig_name="npm.jpg",
+                    taken_at="2024-05-18T11:06:48",
+                    event_group_id="E_NPM",
+                    geo_place_name="故宮博物院",
+                    place_name="故宮博物院",
+                    place_hint="博物館",
+                    subject_tag="小孩觀看大型畫作",
+                    is_kept_media=True,
+                    is_best_in_burst=1,
+                ),
+                MediaItem(
+                    relative_path="ntm.jpg",
+                    orig_name="ntm.jpg",
+                    taken_at="2024-05-19T12:41:01",
+                    event_group_id="E_NTM",
+                    geo_place_name="台灣博物館",
+                    place_name="台灣博物館",
+                    place_hint="公園",
+                    subject_tag="小孩坐在階梯上",
+                    person_names_json='["菲"]',
+                    is_kept_media=True,
+                    is_best_in_burst=1,
+                ),
+                MediaItem(
+                    relative_path="tel.jpg",
+                    orig_name="tel.jpg",
+                    taken_at="2024-05-22T14:25:09",
+                    event_group_id="E_TEL",
+                    geo_place_name="新竹東京威力",
+                    place_name="新竹東京威力",
+                    place_hint="辦公室",
+                    subject_tag="兩男自拍",
+                    person_names_json='["Vito"]',
+                    is_kept_media=True,
+                    is_best_in_burst=1,
+                ),
+            ]
+            run_build_preview_plan_stage("b_v32", sample_items, Path(tmp), rules)
+            by_rel = {it.relative_path: it for it in sample_items}
+            self.assertEqual(by_rel["tfam.jpg"].suggested_filename, "20240518_台北美術館_Vito抱菲_01.jpg")
+            self.assertEqual(by_rel["npm.jpg"].suggested_filename, "20240518_故宮博物院_看大型畫作_01.jpg")
+            self.assertEqual(by_rel["ntm.jpg"].suggested_filename, "20240519_台灣博物館_菲坐階梯_01.jpg")
+            self.assertEqual(by_rel["tel.jpg"].suggested_filename, "20240522_新竹東京威力_Vito自拍_01.jpg")
 
     def test_real_cached_batches_migration_and_v31_replan(self) -> None:
         """Verify seamless SQLite migration + v3.1 folder/filename re-planning on the user's real `.state/review_cache` batches!"""

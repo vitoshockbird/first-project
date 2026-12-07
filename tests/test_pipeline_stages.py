@@ -268,20 +268,20 @@ class TestSixStageWorkbenchPipeline(unittest.TestCase):
             self.assertEqual(items["DCIM/mystery_bike_day1.jpg"].vehicle_name, "MT-07")
             self.assertEqual(items["DCIM/mystery_bike_day1.jpg"].suggested_folder, "03_歷代愛車紀錄/2026_MT-07")
 
-            # Check custom_places & auto reverse-geocoded v3.1 event naming + filename fallback
+            # Check custom_places & auto reverse-geocoded v3.2 event naming (no HHMMSS) + filename fallback
             self.assertEqual(items["DCIM/taipei101_visit.jpg"].partition, PARTITION_EVENT_PLACE)
             self.assertEqual(items["DCIM/taipei101_visit.jpg"].suggested_folder, "01_重要活動與旅遊/2026/2026-07-15_台北101_親子出遊")
-            self.assertTrue(items["DCIM/taipei101_visit.jpg"].suggested_filename.startswith("20260715_163000_台北101_"))
+            self.assertTrue(items["DCIM/taipei101_visit.jpg"].suggested_filename.startswith("20260715_台北101_"))
             self.assertEqual(items["DCIM/mall_visit.jpg"].partition, PARTITION_EVENT_PLACE)
             self.assertEqual(items["DCIM/mall_visit.jpg"].suggested_folder, "01_重要活動與旅遊/2024/2024-04-28_新店裕隆城_親子出遊")
             self.assertEqual(
                 items["DCIM/mall_visit.jpg"].suggested_filename,
-                "20240428_135946_新店裕隆城_木育森林_大熊合照_01.jpg",
+                "20240428_新店裕隆城_木育森林_大熊合照_01.jpg",
             )
             self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].time_source, "filename")
             self.assertTrue(items["DCIM/IMG_20260820_201500.jpg"].is_other_home)
             self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].partition, PARTITION_LIFE_QUARTER)
-            self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].suggested_folder, "02_居家與日常紀錄/2026/2026-08_日常紀錄")
+            self.assertEqual(items["DCIM/IMG_20260820_201500.jpg"].suggested_folder, "02_家人日常集錦/家人合照與生活/2026")
 
             # Batch is now DONE; re-running is cleanly idempotent and doesn't re-invoke VLM
             self.assertEqual(discover_ready_batches(drive_root), [])

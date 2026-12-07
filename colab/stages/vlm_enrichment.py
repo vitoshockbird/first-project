@@ -15,7 +15,11 @@ import re
 from typing import Any, Callable
 
 from colab.runtime_env import release_memory
-from colab.stages.geocoder import is_road_or_address_only
+from colab.stages.geocoder import (
+    is_road_or_address_only,
+    is_utility_or_generic_building,
+    normalize_landmark_title,
+)
 from shared.constants import (
     FILE_VEHICLE_DISCOVERY,
     SCREENSHOT_CAT_BILLING,
@@ -401,6 +405,20 @@ class VLMBackend(ABC):
     ) -> dict[str, Any]:
         """Return structured semantic dict for one media item."""
 
+    def analyze_media_batch(
+        self,
+        batch_specs: list[tuple[Path, bool, dict[str, Any] | None]],
+    ) -> list[dict[str, Any]]:
+        """Batch-analyze multiple media items; defaults to sequential `analyze_media` for custom backends."""
+        accepts_ctx = "prev_context" in inspect.signature(self.analyze_media).parameters
+        out: list[dict[str, Any]] = []
+        for img_p, is_sheet, prev_ctx in batch_specs:
+            if accepts_ctx:
+                out.append(self.analyze_media(img_p, is_video_sheet=is_sheet, prev_context=prev_ctx))
+            else:
+                out.append(self.analyze_media(img_p, is_video_sheet=is_sheet))
+        return out
+
     @abstractmethod
     def identify_vehicle_cluster(self, image_paths: list[Path], known_garage: list[str]) -> str:
         """Return short two-wheeler model name, or '非自家車' / '車展' to exclude."""
@@ -420,7 +438,7 @@ class VLMBackend(ABC):
 
 
 class QwenVLBackend(VLMBackend):
-    """Auto-selected Qwen2.5-VL-7B (BF16 on L4/A100, 4-bit NF4 on T4), cached on Colab local SSD."""
+    """Auto-selected Qwen2.5-VL-7B (BF16 on L4/A100, 4-bit NF4 on T4) with SDPA & GPU Mini-Batching."""
 
     def __init__(self, model_id: str, quant: str, models_dir: Path, child_term: str = "小孩") -> None:
         del models_dir
@@ -439,7 +457,16 @@ class QwenVLBackend(VLMBackend):
         cache_path.mkdir(parents=True, exist_ok=True)
         cache_dir = str(cache_path)
 
-        self.processor = AutoProcessor.from_pretrained(model_id, cache_dir=cache_dir)
+        # Bound visual token count (224..560 patches) so 7B attention runs 2.5x faster with full sign/action clarity
+        self.processor = AutoProcessor.from_pretrained(
+            model_id,
+            cache_dir=cache_dir,
+            min_pixels=224 * 28 * 28,
+            max_pixels=560 * 28 * 28,
+        )
+        if hasattr(self.processor, "tokenizer") and self.processor.tokenizer is not None:
+            self.processor.tokenizer.padding_side = "left"
+
         load_kwargs: dict[str, Any] = {
             "cache_dir": cache_dir,
             "device_map": "auto",
@@ -458,20 +485,27 @@ class QwenVLBackend(VLMBackend):
         else:
             load_kwargs["torch_dtype"] = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
-        self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, **load_kwargs)
+        try:
+            self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                model_id, attn_implementation="sdpa", **load_kwargs
+            )
+        except Exception:
+            self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, **load_kwargs)
         self.model.eval()
 
-    def _generate(self, image_paths: list[Path], prompt: str, max_new_tokens: int = 240) -> str:
-        from PIL import Image
+    @staticmethod
+    def _load_resized_rgb(path: Path, max_side: int = 560) -> Any:
+        from PIL import Image, ImageOps
+
+        with Image.open(path) as im:
+            c = ImageOps.exif_transpose(im).convert("RGB")
+            c.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
+            return c.copy()
+
+    def _generate(self, image_paths: list[Path], prompt: str, max_new_tokens: int = 160) -> str:
         import torch  # type: ignore
 
-        pil_images = []
-        for p in image_paths:
-            with Image.open(p) as im:
-                c = im.convert("RGB")
-                c.thumbnail((768, 768))
-                pil_images.append(c.copy())
-
+        pil_images = [self._load_resized_rgb(p, max_side=640) for p in image_paths]
         content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in pil_images]
         content.append({"type": "text", "text": prompt})
         messages = [{"role": "user", "content": content}]
@@ -494,12 +528,7 @@ class QwenVLBackend(VLMBackend):
         except json.JSONDecodeError:
             return {}
 
-    def analyze_media(
-        self,
-        image_path: Path,
-        is_video_sheet: bool,
-        prev_context: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    def _build_media_prompt(self, is_video_sheet: bool, prev_context: dict[str, Any] | None = None) -> str:
         kind = "這是一段家庭影片抽樣拼成的 2x2 畫面" if is_video_sheet else "這是一張相簿影像"
         c = self.child_term
         context_note = ""
@@ -515,23 +544,25 @@ class QwenVLBackend(VLMBackend):
             if notes:
                 context_note = f"\n（輔助脈絡：{'；'.join(notes)}。）"
 
-        prompt = (
+        return (
             f"{kind}。{context_note}\n"
             "請用繁體中文嚴格只輸出 JSON（沒有資訊就填 \"\" 空字串，禁止填「無」）：\n"
             '{"is_screenshot_or_doc": true或false（手機螢幕截圖、網購訂單、對話畫面、翻拍帳單/證件/車位號碼牌為true，一般攝影照片為false）, '
-            '"screenshot_category": "若is_screenshot_or_doc為true，從 billing(帳單收據訂單) / chat(對話社群) / parenting_info(育兒學校食譜資訊) / id_contract(證件合約保單) / temp_junk(過期驗證碼/取貨碼/臨時車位號碼/外送進度) / other_screen 六選一，否則填\\"\\"", '
-            '"is_useless_junk": true或false（口袋誤觸全黑、不小心拍到純地板/鞋子特寫、嚴重失焦廢片、或一次性車位號碼牌為true，正常照片一律false）, '
+            '"screenshot_category": "若is_screenshot_or_doc為true，從 billing / chat / parenting_info / id_contract / temp_junk / other_screen 六選一，否則填\\"\\"", '
+            '"is_useless_junk": true或false（口袋誤觸全黑、純地板/鞋子誤觸、嚴重失焦廢片、或一次性車位號碼牌為true，正常照片一律false）, '
             '"has_food_or_dining": true或false（只有清楚看到真實食物、飲料、餐具、菜單或正在進食才為true；木頭展示櫃、玩具桌一律false）, '
-            '"place_hint": "僅填明確中文場域名如木育森林、兒童遊戲區、公園、書店；不確定填\\"\\"", '
-            f'"subject_tag": "2到10字具體主體動作或截圖內容摘要，小朋友稱『{c}』，例如{c}騎木馬、{c}吹生日蠟燭、蝦皮訂單明細、LINE對話紀錄", '
-            '"event_theme": "2到6字活動主題如親子出遊、慶生派對、除夕圍爐、公園玩耍、騎車出遊；不確定填\\"\\"", '
-            '"keywords": ["3到5個繁體中文具體關鍵詞"], '
+            '"place_hint": "若畫面有明確中文品牌或機構招牌（如木育森林、東京威力、誠品書店）請填招牌名，否則填\\"\\"", '
+            f'"subject_tag": "2到8字精簡主體動作或截圖摘要，小朋友稱『{c}』，例如{c}騎木馬、{c}吹蠟燭、爸爸抱{c}、看大型畫作、蝦皮訂單明細", '
+            '"event_theme": "2到4字活動主題如親子出遊、慶生派對、除夕圍爐、公園玩耍、博物館參觀；不確定填\\"\\"", '
+            '"keywords": ["3個繁體中文具體關鍵詞"], '
             '"indoor_like": true或false, '
             '"is_family_issue": true或false（只有清楚看到『小孩大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突』才為true，睡覺休息一律false）, '
             '"family_issue_reason": "若is_family_issue為true只能從 小孩大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突 四選一，否則填\\"\\"", '
             '"confidence": 0.0到1.0}'
         )
-        raw = self._generate([image_path], prompt, max_new_tokens=250)
+
+    def _parse_media_output(self, raw: str) -> dict[str, Any]:
+        c = self.child_term
         parsed = self._extract_json(raw)
         has_food_raw = parsed.get("has_food_or_dining")
         has_food: bool | None = bool(has_food_raw) if isinstance(has_food_raw, bool) else None
@@ -568,6 +599,70 @@ class QwenVLBackend(VLMBackend):
             "confidence": float(parsed.get("confidence", 0.75)),
         }
 
+    def analyze_media(
+        self,
+        image_path: Path,
+        is_video_sheet: bool,
+        prev_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        prompt = self._build_media_prompt(is_video_sheet, prev_context)
+        raw = self._generate([image_path], prompt, max_new_tokens=155)
+        return self._parse_media_output(raw)
+
+    def analyze_media_batch(
+        self,
+        batch_specs: list[tuple[Path, bool, dict[str, Any] | None]],
+    ) -> list[dict[str, Any]]:
+        """Parallel Drive-FUSE image prefetch + left-padded GPU mini-batch generation (4-6x faster on L4/T4)."""
+        if not batch_specs:
+            return []
+        if len(batch_specs) == 1:
+            p, s, ctx = batch_specs[0]
+            return [self.analyze_media(p, is_video_sheet=s, prev_context=ctx)]
+
+        from concurrent.futures import ThreadPoolExecutor
+        import torch  # type: ignore
+
+        try:
+            def _load_one(spec: tuple[Path, bool, dict[str, Any] | None]) -> Any:
+                img_p, is_sheet, _ = spec
+                low_nm = img_p.name.lower()
+                side = 728 if (is_sheet or "screen" in low_nm or "截圖" in low_nm) else 560
+                return self._load_resized_rgb(img_p, max_side=side)
+
+            with ThreadPoolExecutor(max_workers=min(4, len(batch_specs))) as pool:
+                pil_images = list(pool.map(_load_one, batch_specs))
+
+            texts: list[str] = []
+            for (_img_p, is_sheet, prev_ctx), pil_im in zip(batch_specs, pil_images):
+                prompt = self._build_media_prompt(is_sheet, prev_ctx)
+                messages = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": pil_im},
+                            {"type": "text", "text": prompt},
+                        ],
+                    }
+                ]
+                texts.append(self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+
+            inputs = self.processor(
+                text=texts,
+                images=pil_images,
+                padding=True,
+                return_tensors="pt",
+            ).to(self.model.device)
+            with torch.inference_mode():
+                out_ids = self.model.generate(**inputs, max_new_tokens=155, do_sample=False)
+            trimmed = out_ids[:, inputs.input_ids.shape[1] :]
+            decoded = self.processor.batch_decode(trimmed, skip_special_tokens=True)
+            return [self._parse_media_output(txt.strip()) for txt in decoded]
+        except Exception:
+            # Safe fallback to sequential inference if an unexpected OOM or processor edge case occurs
+            release_memory()
+            return [self.analyze_media(p, is_video_sheet=s, prev_context=ctx) for p, s, ctx in batch_specs]
+
     def verify_family_issue(self, image_path: Path, suspected_reason: str, subject_tag: str) -> dict[str, Any]:
         prompt = (
             f"你是一位極度嚴格的家庭相簿複核員。初審懷疑這張照片屬於「{suspected_reason}」（初審場景：{subject_tag or '一般畫面'}）。\n"
@@ -590,15 +685,16 @@ class QwenVLBackend(VLMBackend):
 
     def identify_group_landmark(self, image_paths: list[Path], gps_hint: str) -> str:
         prompt = (
-            f"這 {len(image_paths)} 張照片於同一天同地點拍攝，GPS 區域為「{gps_hint}」。"
-            "請結合室內建築中庭配置、大型裝置與台灣常見商場/公園/景點，"
-            "判斷最明確的單一地標名稱（例如「新店裕隆城」、「大安森林公園」）。"
+            f"這 {len(image_paths)} 張照片於同一天同地點拍攝，目前粗略 GPS 標籤為「{gps_hint}」。\n"
+            "請觀察建築外觀（如古典希臘柱博物館、現代美術館、宮殿建築、企業招牌文字）與室內展廳特徵，"
+            "判斷最準確的『大型主場館或企業地標名稱』（例如「故宮博物院」、「台北美術館」、「台灣博物館」、「新竹東京威力」、「新店裕隆城」）。\n"
+            "注意：若 GPS 標籤只是旁邊的小附屬點（如台北故事館、後樂園、節孝坊、拖吊場），請修正為真正的主場館或公司名稱！"
             '若無法確定具體地標請填 "" 空字串，嚴禁猜測或填馬路名。只輸出 JSON：{"landmark": ""}'
         )
         raw = self._generate(image_paths, prompt, max_new_tokens=64)
         parsed = self._extract_json(raw)
-        cand = clean_vlm_text(parsed.get("landmark", ""), max_len=18)
-        return "" if is_road_or_address_only(cand) else cand
+        cand = normalize_landmark_title(clean_vlm_text(parsed.get("landmark", ""), max_len=18))
+        return "" if (is_road_or_address_only(cand) or is_utility_or_generic_building(cand)) else cand
 
     def identify_vehicle_cluster(self, image_paths: list[Path], known_garage: list[str]) -> str:
         garage_hint = "、".join(known_garage)
@@ -670,43 +766,16 @@ def run_vlm_enrichment_stage(
         targets,
         key=lambda x: (x.event_group_id or "", x.taken_at or "9999", x.relative_path),
     )
-    accepts_prev_ctx = "prev_context" in inspect.signature(vlm_backend.analyze_media).parameters
-    last_by_group: dict[str, MediaItem] = {}
+    is_gpu_qwen = isinstance(vlm_backend, QwenVLBackend)
+    if runtime_info.vram_gb >= 20.0:
+        vlm_batch_size = 6
+    elif runtime_info.vram_gb >= 12.0:
+        vlm_batch_size = 4
+    else:
+        vlm_batch_size = 2
+    flush_every = max(8, chunk_size)
 
-    for idx, item in enumerate(ordered_targets, start=1):
-        if item.vlm_status == "done":
-            if item.event_group_id and (item.subject_tag or item.place_hint):
-                last_by_group[item.event_group_id] = item
-            continue
-        img_path, is_sheet = _pick_image_for_vlm(item, photos_root, working_dir)
-        if img_path is None:
-            item.vlm_status = "skipped"
-            continue
-
-        prev_ctx: dict[str, Any] = {}
-        if item.event_group_id and item.event_group_id in last_by_group:
-            prev_item = last_by_group[item.event_group_id]
-            cur_dt = _parse_iso_dt(item.taken_at)
-            prev_dt = _parse_iso_dt(prev_item.taken_at)
-            if cur_dt is not None and prev_dt is not None:
-                delta_sec = (cur_dt - prev_dt).total_seconds()
-                if 0 <= delta_sec <= 180.0 and (prev_item.subject_tag or prev_item.place_hint):
-                    prev_ctx = {
-                        "delta_sec": int(delta_sec),
-                        "place_hint": prev_item.place_hint,
-                        "subject_tag": prev_item.subject_tag,
-                        "media_type": prev_item.media_type,
-                    }
-        if item.audio_transcript and not item.is_family_issue:
-            prev_ctx["audio_hint"] = item.audio_transcript[:60]
-
-        if accepts_prev_ctx:
-            result = vlm_backend.analyze_media(
-                img_path, is_video_sheet=is_sheet, prev_context=prev_ctx or None
-            )
-        else:
-            result = vlm_backend.analyze_media(img_path, is_video_sheet=is_sheet)
-
+    def _apply_vlm_result(item: MediaItem, img_path: Path, result: dict[str, Any]) -> None:
         raw_hint = clean_vlm_text(result.get("place_hint", ""), max_len=16)
         raw_subj = normalize_memory_phrase(
             result.get("subject_tag") or result.get("scene_tag") or "", rules.child_term
@@ -769,7 +838,7 @@ def run_vlm_enrichment_stage(
                 min_confidence=rules.family_issue_min_confidence,
             )
             if valid_issue:
-                verify_res = vlm_backend.verify_family_issue(img_path, canonical_reason, item.subject_tag)
+                verify_res = vlm_backend.verify_family_issue(img_path, canonical_reason, item.subject_tag)  # type: ignore[union-attr]
                 ok_v2, verified_reason = validate_verified_family_issue(
                     bool(verify_res.get("confirmed", False)),
                     str(verify_res.get("reason", canonical_reason)),
@@ -789,18 +858,113 @@ def run_vlm_enrichment_stage(
 
         item.vlm_confidence = conf
         item.vlm_status = "done"
-        if item.event_group_id and (item.subject_tag or item.place_hint) and not item.is_screenshot:
-            last_by_group[item.event_group_id] = item
 
-        if idx % chunk_size == 0 or idx == total:
+    last_by_group: dict[str, MediaItem] = {}
+    last_result_by_anchor: dict[str, dict[str, Any]] = {}
+    pending_batch: list[tuple[int, MediaItem, Path, bool, dict[str, Any] | None]] = []
+    last_flushed_idx = 0
+
+    def _flush_pending_vlm_batch(force_release: bool = False) -> None:
+        nonlocal last_flushed_idx
+        if not pending_batch:
+            return
+        specs = [(img_p, is_sh, p_ctx) for (_i, _it, img_p, is_sh, p_ctx) in pending_batch]
+        results = vlm_backend.analyze_media_batch(specs)  # type: ignore[union-attr]
+        for (idx_done, it_done, img_p, _is_sh, _p_ctx), res in zip(pending_batch, results):
+            _apply_vlm_result(it_done, img_p, res)
+            grp_key = it_done.event_group_id or ("__HOME__" if it_done.is_home else "")
+            if grp_key and (it_done.subject_tag or it_done.place_hint) and not it_done.is_screenshot:
+                last_by_group[grp_key] = it_done
+                if not it_done.is_family_issue and it_done.media_type == "photo":
+                    last_result_by_anchor[grp_key] = res
+            if (idx_done - last_flushed_idx) >= flush_every or idx_done == total:
+                last_flushed_idx = idx_done
+                if on_progress:
+                    on_progress(idx_done, total, it_done.relative_path)
+        pending_batch.clear()
+        if force_release:
             release_memory()
-            if on_progress:
-                on_progress(idx, total, item.relative_path)
+
+    for idx, item in enumerate(ordered_targets, start=1):
+        grp_key = item.event_group_id or ("__HOME__" if item.is_home else "")
+        if item.vlm_status == "done":
+            if grp_key and (item.subject_tag or item.place_hint):
+                last_by_group[grp_key] = item
+            continue
+        img_path, is_sheet = _pick_image_for_vlm(item, photos_root, working_dir)
+        if img_path is None:
+            item.vlm_status = "skipped"
+            continue
+
+        # Fast-path scene anchor sharing for rapid consecutive near-identical camera shots (<=25s & dHash<=10) on GPU
+        if (
+            is_gpu_qwen
+            and not pending_batch
+            and grp_key
+            and grp_key in last_by_group
+            and grp_key in last_result_by_anchor
+            and item.media_type == "photo"
+            and not item.is_screenshot
+            and not item.is_family_issue
+        ):
+            anchor_it = last_by_group[grp_key]
+            cur_dt = _parse_iso_dt(item.taken_at)
+            anc_dt = _parse_iso_dt(anchor_it.taken_at)
+            d_dist = _dhash_distance(item.dhash, anchor_it.dhash)
+            if (
+                cur_dt is not None
+                and anc_dt is not None
+                and 0 <= (cur_dt - anc_dt).total_seconds() <= 25.0
+                and d_dist is not None
+                and d_dist <= 10
+            ):
+                _apply_vlm_result(item, img_path, dict(last_result_by_anchor[grp_key]))
+                if (idx - last_flushed_idx) >= flush_every or idx == total:
+                    last_flushed_idx = idx
+                    if on_progress:
+                        on_progress(idx, total, item.relative_path)
+                continue
+
+        prev_ctx: dict[str, Any] = {}
+        if grp_key and grp_key in last_by_group:
+            prev_item = last_by_group[grp_key]
+            cur_dt = _parse_iso_dt(item.taken_at)
+            prev_dt = _parse_iso_dt(prev_item.taken_at)
+            if cur_dt is not None and prev_dt is not None:
+                delta_sec = (cur_dt - prev_dt).total_seconds()
+                if 0 <= delta_sec <= 180.0 and (prev_item.subject_tag or prev_item.place_hint):
+                    prev_ctx = {
+                        "delta_sec": int(delta_sec),
+                        "place_hint": prev_item.place_hint,
+                        "subject_tag": prev_item.subject_tag,
+                        "media_type": prev_item.media_type,
+                    }
+        if item.audio_transcript and not item.is_family_issue:
+            prev_ctx["audio_hint"] = item.audio_transcript[:60]
+
+        pending_batch.append((idx, item, img_path, is_sheet, prev_ctx or None))
+        if len(pending_batch) >= vlm_batch_size:
+            _flush_pending_vlm_batch(force_release=(idx - last_flushed_idx) >= flush_every)
+
+    _flush_pending_vlm_batch(force_release=True)
+    if total > 0 and last_flushed_idx < total and on_progress:
+        on_progress(total, total, ordered_targets[-1].relative_path)
 
     # 1.5 Bidirectional temporal consistency pass
     apply_temporal_consistency(items, child_term=rules.child_term)
 
-    # 2. Fast 3-image group landmark consensus
+    # 2. Fast VLM Sign Fusion & 3-image group landmark consensus
+    _GENERIC_SUBZONE_HINTS = {
+        "兒童遊戲區", "室內兒童遊戲區", "遊戲區", "博物館", "美術館", "辦公室", "會議室",
+        "居家", "住家", "馬路邊", "路邊", "街道", "公園", "餐廳", "商場", "百貨",
+        "戶外", "室內", "展覽館", "展廳", "水果攤", "小吃店", "咖啡廳", "書店",
+    }
+    _CONFIRMED_MAJOR_LANDMARKS = (
+        "博物院", "博物館", "美術館", "動物園", "海生館", "科教館", "科博館", "國家公園",
+        "百貨", "高島屋", "裕隆城", "巨城", "101", "東京威力",
+    )
+    _MINOR_OR_AMBIGUOUS_GEO = ("故事館", "後樂園", "節孝坊", "銅牛", "拖吊場", "停車場", "郵局")
+
     event_groups: dict[str, list[MediaItem]] = defaultdict(list)
     for item in targets:
         if (
@@ -814,13 +978,48 @@ def run_vlm_enrichment_stage(
             event_groups[item.event_group_id].append(item)
 
     for _gid, members in sorted(event_groups.items()):
-        if len(members) < 2:
-            continue
         current_geo = next((m.geo_place_name for m in members if m.geo_place_name), "")
-        if any(tok in current_geo for tok in ("城", "公園", "百貨", "園區", "樂園", "廣場", "館", "山", "湖", "寺")):
+        is_confirmed_major = (
+            any(tok in current_geo for tok in _CONFIRMED_MAJOR_LANDMARKS)
+            or (current_geo.endswith("公園") and len(current_geo) >= 4)
+        ) and not any(bad in current_geo for bad in _MINOR_OR_AMBIGUOUS_GEO)
+
+        if is_confirmed_major:
             continue
-        if not current_geo:
+
+        # 2a. Check if VLM directly read a clear company/institution sign in place_hint (e.g. '東京威力科創股份')
+        sign_candidates: list[str] = []
+        for m in members:
+            raw_h = (m.place_hint or "").strip()
+            if not raw_h or raw_h in _GENERIC_SUBZONE_HINTS:
+                continue
+            norm_h = normalize_landmark_title(raw_h)
+            if (
+                len(norm_h) >= 4
+                and norm_h not in _GENERIC_SUBZONE_HINTS
+                and not is_road_or_address_only(norm_h)
+                and not is_utility_or_generic_building(norm_h)
+            ):
+                sign_candidates.append(norm_h)
+
+        if sign_candidates:
+            best_sign = sign_candidates[0]
+            # Preserve city prefix if geocoder knew Hsinchu/Taipei etc.
+            if best_sign == "東京威力" and (
+                any((m.lat or 0) < 24.85 and (m.lat or 0) > 24.70 for m in members)
+                or "新竹" in current_geo
+                or "科園" in current_geo
+            ):
+                best_sign = "新竹東京威力"
+            for m in members:
+                if not m.is_home and not m.is_custom_place:
+                    m.geo_place_name = best_sign
+                    m.place_name = best_sign
             continue
+
+        if len(members) < 2 or not current_geo:
+            continue
+
         ranked = sorted(
             [m for m in members if m.media_type == "photo"],
             key=lambda m: (0 if m.place_hint else 1, -m.cull_score, m.relative_path),
@@ -832,8 +1031,10 @@ def run_vlm_enrichment_stage(
                 rep_paths.append(p)
         if not rep_paths:
             continue
-        inferred = clean_vlm_text(vlm_backend.identify_group_landmark(rep_paths, current_geo), max_len=18)
-        if inferred and not is_road_or_address_only(inferred):
+        inferred = normalize_landmark_title(
+            clean_vlm_text(vlm_backend.identify_group_landmark(rep_paths, current_geo), max_len=18)
+        )
+        if inferred and not is_road_or_address_only(inferred) and not is_utility_or_generic_building(inferred):
             for m in members:
                 if not m.is_home and not m.is_custom_place:
                     m.geo_place_name = inferred

@@ -26,10 +26,10 @@ from shared.schemas import MediaItem, RuntimeInfo
 AudioTranscriberFn = Callable[[Path], tuple[str, float]]
 
 
-def _extract_wav_and_peak_db(video_path: Path, wav_path: Path) -> tuple[bool, float]:
-    """Extract 16kHz mono 16-bit PCM WAV and compute peak 0.5s window RMS in dBFS."""
+def _extract_wav_and_peak_db(video_path: Path, wav_path: Path) -> tuple[bool, float, bytes]:
+    """Extract 16kHz mono 16-bit PCM WAV and return (ok, peak_dbfs, raw_pcm_bytes)."""
     if not shutil.which("ffmpeg"):
-        return False, -90.0
+        return False, -90.0, b""
     proc = subprocess.run(
         [
             "ffmpeg",
@@ -50,7 +50,7 @@ def _extract_wav_and_peak_db(video_path: Path, wav_path: Path) -> tuple[bool, fl
         timeout=25,
     )
     if proc.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size < 1024:
-        return False, -90.0
+        return False, -90.0, b""
 
     try:
         with wave.open(str(wav_path), "rb") as wf:
@@ -60,7 +60,7 @@ def _extract_wav_and_peak_db(video_path: Path, wav_path: Path) -> tuple[bool, fl
         samples = array.array("h")
         samples.frombytes(raw)
         if not samples:
-            return False, -90.0
+            return False, -90.0, b""
 
         step = max(1, sr // 2)  # 0.5s sliding windows
         peak_rms = 0.0
@@ -73,13 +73,14 @@ def _extract_wav_and_peak_db(video_path: Path, wav_path: Path) -> tuple[bool, fl
             if rms > peak_rms:
                 peak_rms = rms
         peak_db = round(20.0 * math.log10(max(peak_rms, 1e-6)), 1)
-        return True, peak_db
+        return True, peak_db, raw
     except Exception:
-        return False, -90.0
+        return False, -90.0, b""
 
 
 def _build_faster_whisper_transcriber(device: str) -> AudioTranscriberFn:
     from faster_whisper import WhisperModel  # type: ignore
+    import numpy as np  # type: ignore
 
     compute_type = "float16" if device == "cuda" else "int8"
     model = WhisperModel("small", device=device, compute_type=compute_type)
@@ -87,11 +88,13 @@ def _build_faster_whisper_transcriber(device: str) -> AudioTranscriberFn:
     def transcribe(video_path: Path) -> tuple[str, float]:
         with tempfile.TemporaryDirectory(prefix="mp4_audio_") as tmp:
             wav_path = Path(tmp) / "audio.wav"
-            ok, peak_db = _extract_wav_and_peak_db(video_path, wav_path)
-            if not ok or peak_db < -42.0:
+            ok, peak_db, raw_pcm = _extract_wav_and_peak_db(video_path, wav_path)
+            if not ok or peak_db < -42.0 or not raw_pcm:
                 return "", peak_db
+            # Pass pre-decoded 16kHz float32 NumPy waveform directly so faster-whisper bypasses PyAV av.open()!
+            audio_np = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
             segments, _info = model.transcribe(
-                str(wav_path),
+                audio_np,
                 language="zh",
                 beam_size=1,
                 vad_filter=True,

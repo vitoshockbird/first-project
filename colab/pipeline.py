@@ -382,7 +382,7 @@ def run_batch(
                     rules=rules,
                     runtime_info=runtime_info,
                     vlm_backend=vlm_backend,
-                    chunk_size=2,
+                    chunk_size=12,
                     on_progress=on_s5,
                 )
                 db.upsert_items(items)

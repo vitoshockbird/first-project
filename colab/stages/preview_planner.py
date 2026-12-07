@@ -1,14 +1,18 @@
-"""S6: Build v3.1 intuitive folder hierarchy & person-aware searchable filenames.
+"""S6: Build v3.2 Zero-Duplication intuitive folder hierarchy & crisp HHMMSS-free filenames.
 
 Supports:
-- `folder_layout_version == "v3"` (default):
-  - `01_重要活動與旅遊/YYYY/YYYY-MM-DD_地點_主題` (including home celebrations like 慶生/除夕/抓周!)
-  - `02_居家與日常紀錄/YYYY/YYYY-MM_日常紀錄` (+ automatic `MM-DD_微事件` sub-folders when >=3 same-activity shots!)
+- `folder_layout_version == "v3"` (default — Option A Zero-Duplication Single-Home Taxonomy):
+  - `01_重要活動與旅遊/YYYY/YYYY-MM-DD_地點_主題`: keeps 100% of outing/travel & home celebration photos intact
+    in one event folder (never split or duplicated elsewhere).
+  - `02_家人日常集錦/<成員>/YYYY`: solo daily photos of a single recognized family member go directly here!
+  - `02_家人日常集錦/家人合照與生活/YYYY`: multi-person daily group shots & general daily life records.
   - `03_歷代愛車紀錄/YYYY-YYYY_二輪車款`
   - `04_資訊截圖與單據/01_帳單收據與網購訂單` .. `05_其他資訊截圖`
   - `05_家庭特別紀錄/YYYY-MM_原因`
   - `99_待清理回收桶/01_轉檔壓縮次佳副本` .. `05_原況照片伴生微短片`
   - `exact_duplicate` -> marked `exact_duplicate` (NEVER copied/downloaded!)
+- Filenames in v3 omit `_HHMMSS`, drop generic sub-zone clutter (`兒童遊戲區`, `博物館`, `辦公室`),
+  and merge recognized member names naturally into action phrases (`Vito抱菲`, `菲坐階梯`, `Vito自拍`).
 - `folder_layout_version == "v2_legacy"`: classic v2.2 paths for backward compatibility.
 """
 
@@ -18,9 +22,16 @@ from collections import Counter, defaultdict
 from datetime import datetime
 import json
 from pathlib import Path
+from statistics import median
 import re
 
-from colab.stages.geocoder import is_specific_landmark_name
+from colab.stages.geocoder import (
+    CachedReverseGeocoder,
+    is_road_or_address_only,
+    is_specific_landmark_name,
+    is_utility_or_generic_building,
+    normalize_landmark_title,
+)
 from colab.stages.vlm_enrichment import (
     classify_screenshot_category,
     clean_vlm_text,
@@ -31,6 +42,7 @@ from shared.constants import (
     FILE_DONE_FLAG,
     FILE_PREVIEW_SUMMARY,
     FOLDER_DAILY,
+    FOLDER_DAILY_GROUP_SUBDIR,
     FOLDER_EVENTS,
     FOLDER_FAMILY_ISSUES,
     FOLDER_VEHICLES,
@@ -53,6 +65,8 @@ from shared.rules_config import OrganizerRules
 from shared.schemas import MediaItem, utc_now_iso, write_json_atomic
 
 _GENERIC_DATE_RE = re.compile(r"^(?:19|20)\d{2}(?:[-_]?(?:0[1-9]|1[0-2]))?(?:[-_]?(?:0[1-9]|[12]\d|3[01]))?$")
+_NUMBERED_HOME_RE = re.compile(r"^住家[_-]?\d+$")
+_ADULT_CHILD_INTERACT_RE = re.compile(r"^(?:爸爸|父親|媽媽|母親|父母|大人)([\u4e00-\u9fff]{1,4}?)(?:小孩|兒童|孩子|寶寶|嬰兒)$")
 _DINING_THEME_TOKENS = ("餐廳", "用餐", "聚餐")
 _HOME_MILESTONE_WORDS = (
     "慶生", "生日", "蠟燭", "抓周", "收涎", "滿月", "除夕", "圍爐", "年夜飯",
@@ -68,10 +82,57 @@ _THEME_NORMALIZATION = {
     "家庭遊戲時間": "親子遊玩",
     "學習與遊戲": "親子遊玩",
     "室內遊戲": "親子遊玩",
+    "親子活動": "親子遊玩",
+    "親子互動": "親子遊玩",
+    "博物館活動": "博物館參觀",
     "家庭旅遊": "親子出遊",
     "逛街遊玩": "親子出遊",
     "購物": "逛街出遊",
 }
+_REDUNDANT_FILENAME_SUBZONES = frozenset(
+    {
+        "兒童遊戲區",
+        "室內兒童遊戲區",
+        "遊戲區",
+        "親子遊戲區",
+        "博物館",
+        "美術館",
+        "博物院",
+        "展覽館",
+        "展廳",
+        "藝術館",
+        "辦公室",
+        "會議室",
+        "公司",
+        "工廠",
+        "居家",
+        "住家",
+        "客廳",
+        "臥室",
+        "房間",
+        "餐廳",
+        "廚房",
+        "馬路邊",
+        "路邊",
+        "街道",
+        "人行道",
+        "騎樓",
+        "公園",
+        "廣場",
+        "商場",
+        "百貨",
+        "購物中心",
+        "室內",
+        "戶外",
+        "室外",
+    }
+)
+_ADULT_NAME_HINTS = (
+    "爸", "媽", "父", "母", "老公", "老婆", "先生", "太太", "自己",
+    "阿公", "阿嬤", "爺", "奶", "外公", "外婆", "叔", "姨", "舅", "姑",
+)
+_INDOOR_MALL_TOKENS = ("裕隆城", "百貨", "高島屋", "商城", "購物中心", "巨城", "101")
+_MINOR_STALE_GEO_WORDS = ("故事館", "後樂園", "節孝坊", "銅牛")
 
 
 def _select_group_event_theme(members: list[MediaItem], child_term: str) -> str:
@@ -129,13 +190,16 @@ def _quarter_folder_legacy(dt: datetime | None) -> str:
     return f"{dt.year}/{dt.year}_Q{quarter}_生活紀錄"
 
 
-def _monthly_daily_folder_v3(dt: datetime | None, micro_topic: str = "") -> str:
-    if dt is None:
-        return f"{FOLDER_DAILY}/未定年份_日常紀錄"
-    base = f"{FOLDER_DAILY}/{dt.year}/{dt.strftime('%Y-%m')}_日常紀錄"
-    if micro_topic:
-        return f"{base}/{dt.strftime('%m-%d')}_{micro_topic}"
-    return base
+def _daily_single_home_folder_v3(dt: datetime | None, highlight_persons: list[str]) -> str:
+    """Option A Zero-Duplication Daily Routing:
+    - Exactly 1 recognized family member -> `02_家人日常集錦/<成員>/<YYYY>`
+    - 2+ members or 0 specific members -> `02_家人日常集錦/家人合照與生活/<YYYY>`
+    """
+    yr = str(dt.year) if dt is not None else "未定年份"
+    if len(highlight_persons) == 1:
+        member = sanitize_segment(highlight_persons[0], fallback=FOLDER_DAILY_GROUP_SUBDIR)
+        return f"{FOLDER_DAILY}/{member}/{yr}"
+    return f"{FOLDER_DAILY}/{FOLDER_DAILY_GROUP_SUBDIR}/{yr}"
 
 
 def _parse_person_names(item: MediaItem) -> list[str]:
@@ -148,38 +212,134 @@ def _parse_person_names(item: MediaItem) -> list[str]:
         return []
 
 
-def _inject_person_names_into_subject(subj: str, person_names: list[str], child_term: str) -> str:
-    """Replace generic `小孩` with specific family name(s) (e.g. `女兒`, `女兒與老婆`) when recognized."""
-    if not person_names:
-        return subj
-    if len(person_names) == 1:
-        who = person_names[0]
-    elif len(person_names) == 2:
-        who = f"{person_names[0]}與{person_names[1]}"
+def _canonical_order_persons(person_names: list[str], rules: OrganizerRules | None = None) -> list[str]:
+    """Keep multi-person order deterministic across adjacent shots (following roster order)."""
+    if len(person_names) <= 1:
+        return list(dict.fromkeys(person_names))
+    unique = list(dict.fromkeys(person_names))
+    if rules and rules.people_roster:
+        rank = {sanitize_segment(p.name): idx for idx, p in enumerate(rules.people_roster)}
+        unique.sort(key=lambda n: (rank.get(n, 999), n))
+    return unique
+
+
+def _is_likely_adult_name(name: str) -> bool:
+    if not name:
+        return False
+    if re.search(r"[A-Za-z]", name):
+        return True
+    return any(tok in name for tok in _ADULT_NAME_HINTS)
+
+
+def _tighten_action_phrase(subj: str) -> str:
+    """Shorten verbose VLM action phrases into crisp, natural album descriptions."""
+    if not subj:
+        return ""
+    s = subj.replace("觀看", "看").replace("手牽手", "牽手")
+    s = re.sub(r"(?:坐在|在)([\u4e00-\u9fff]{1,5})上睡覺$", r"坐\1睡覺", s)
+    s = re.sub(r"坐在([\u4e00-\u9fff]{2,5})上$", r"坐\1", s)
+    s = re.sub(r"在(沙坑|球池|水池|草地|滑梯|鞦韆)玩耍$", r"玩\1", s)
+    return s
+
+
+def _inject_person_names_into_subject(
+    subj: str,
+    person_names: list[str],
+    child_term: str,
+    rules: OrganizerRules | None = None,
+) -> str:
+    """Merge recognized family member name(s) cleanly into action phrase without redundant role words."""
+    ordered = _canonical_order_persons(person_names, rules)
+    s = _tighten_action_phrase(subj)
+
+    if not ordered:
+        # When no specific member was recognized (e.g. back turned at museum), drop generic leading '小孩' on clear actions
+        if child_term and s.startswith(child_term) and len(s) - len(child_term) >= 3:
+            return s[len(child_term) :][:22]
+        return s[:22]
+
+    if len(ordered) == 1:
+        who = ordered[0]
+        if not s or s == "紀錄":
+            return who
+        if "自拍" in s:
+            return f"{who}自拍"[:22]
+        if who in s:
+            return s[:22]
+        if child_term and child_term in s and not _is_likely_adult_name(who):
+            return s.replace(child_term, who, 1)[:22]
+        if _is_likely_adult_name(who):
+            for role_w in ("爸爸", "父親", "媽媽", "母親", "大人"):
+                if role_w in s:
+                    return s.replace(role_w, who, 1)[:22]
+        if child_term and s.startswith(child_term) and len(s) > len(child_term):
+            s = s[len(child_term) :]
+        return (f"{who}{s}" if len(s) <= 5 else f"{who}_{s}")[:24]
+
+    if len(ordered) == 2:
+        p1, p2 = ordered[0], ordered[1]
+        who = f"{p1}與{p2}"
+        if not s or s == "紀錄":
+            return who
+        if "自拍" in s:
+            return f"{who}自拍"[:22]
+
+        # Adult-child interaction (e.g. '爸爸抱小孩' + ['菲', 'Vito'] -> 'Vito抱菲')
+        m_act = _ADULT_CHILD_INTERACT_RE.match(s)
+        if m_act:
+            verb = m_act.group(1)
+            adults = [p for p in ordered if _is_likely_adult_name(p)]
+            kids = [p for p in ordered if not _is_likely_adult_name(p)]
+            if len(adults) == 1 and len(kids) == 1:
+                return f"{adults[0]}{verb}{kids[0]}"[:22]
+            return f"{who}{verb}"[:22]
+
+        # Two children doing an activity together (e.g. '小孩牽手' + ['菲', '騰'] -> '菲與騰牽手')
+        if child_term and s.startswith(child_term) and not any(_is_likely_adult_name(p) for p in ordered):
+            rest = s[len(child_term) :]
+            return (f"{who}{rest}" if rest else who)[:24]
+
+        if child_term and s.startswith(child_term) and len(s) > len(child_term):
+            s = s[len(child_term) :]
+        if who in s:
+            return s[:24]
+        return f"{who}_{s}"[:24]
+
+    who_many = f"{ordered[0]}與家人"
+    if not s or s == "紀錄":
+        return who_many
+    if child_term and s.startswith(child_term) and len(s) > len(child_term):
+        s = s[len(child_term) :]
+    return f"{who_many}_{s}"[:24]
+
+
+def _memory_subject_label(
+    item: MediaItem,
+    place_label: str,
+    child_term: str,
+    rules: OrganizerRules | None = None,
+) -> str:
+    """Build a crisp, person-aware memory label omitting redundant sub-zone hints ('兒童遊戲區', '博物館', '辦公室')."""
+    raw_hint = sanitize_segment(item.place_hint, fallback="") if is_meaningful_place_hint(item.place_hint) else ""
+    if raw_hint in _REDUNDANT_FILENAME_SUBZONES:
+        hint = ""
+    elif raw_hint and place_label and (
+        raw_hint in place_label or normalize_landmark_title(raw_hint) in place_label
+    ):
+        hint = ""
     else:
-        who = f"{person_names[0]}與家人"
+        hint = raw_hint
 
-    if not subj or subj == "紀錄":
-        return who
-    if who in subj:
-        return subj[:24]
-    if child_term and child_term in subj and len(person_names) == 1:
-        return subj.replace(child_term, who, 1)[:24]
-    return f"{who}_{subj}"[:26]
-
-
-def _memory_subject_label(item: MediaItem, place_label: str, child_term: str) -> str:
-    """Build a crisp, person-aware memory label with zero '無'/acronym junk."""
-    hint = sanitize_segment(item.place_hint, fallback="") if is_meaningful_place_hint(item.place_hint) else ""
-    subj = sanitize_segment(
+    raw_subj = sanitize_segment(
         normalize_memory_phrase(item.subject_tag or item.scene_tag, child_term=child_term),
         fallback="",
     )
-    person_names = _parse_person_names(item)
-    subj = _inject_person_names_into_subject(subj, person_names, child_term)
+    if raw_subj and place_label and normalize_landmark_title(raw_subj) in place_label:
+        raw_subj = ""
 
-    if hint and place_label and hint in place_label:
-        hint = ""
+    person_names = _parse_person_names(item)
+    subj = _inject_person_names_into_subject(raw_subj, person_names, child_term, rules=rules)
+
     if hint and subj:
         if hint in subj:
             return subj[:24]
@@ -194,13 +354,21 @@ def _memory_subject_label(item: MediaItem, place_label: str, child_term: str) ->
 
 
 def _effective_item_place(item: MediaItem, group_place: str) -> str:
-    """Keep concrete park/landmark names intact; only tag '公園' when stepping out of a non-park mall/venue."""
-    if "公園" in (group_place or ""):
-        return group_place
-    if item.place_hint and "公園" in item.place_hint:
+    """Keep museum/park/campus landmark names intact; only tag '公園' when stepping outside an indoor shopping mall."""
+    gp = group_place or ""
+    if not gp:
+        return gp
+    if "公園" in gp:
+        return gp
+    if item.place_hint and "公園" in item.place_hint and any(m in gp for m in _INDOOR_MALL_TOKENS):
         hint_clean = sanitize_segment(item.place_hint, fallback="公園")
         return hint_clean if hint_clean != "公園" else "公園"
-    return group_place
+    return gp
+
+
+def _clean_home_place_token(raw_place: str) -> str:
+    tok = sanitize_segment(raw_place or "住家", fallback="住家")
+    return "住家" if _NUMBERED_HOME_RE.match(tok) else tok
 
 
 def run_build_preview_plan_stage(
@@ -210,10 +378,18 @@ def run_build_preview_plan_stage(
     rules: OrganizerRules,
     all_gpu_stages_complete: bool = True,
 ) -> dict:
-    """Populate clean v3.1 (or v2_legacy) virtual partition, folder, and searchable filename for every item."""
+    """Populate clean v3.2 Zero-Duplication virtual partition, folder, and HHMMSS-free filename for every item."""
     use_v3 = rules.folder_layout_version != "v2_legacy"
     ignore_set = {f.strip().lower() for f in rules.ignore_folder_names}
     child_term = rules.child_term or "小孩"
+
+    allowed_highlight_members: set[str] | None = None
+    if rules.people_roster:
+        allowed_highlight_members = {
+            sanitize_segment(p.name)
+            for p in rules.people_roster
+            if p.name.strip() and p.include_in_highlights
+        }
 
     ev_root = f"{FOLDER_EVENTS}/" if use_v3 else ""
     veh_root = FOLDER_VEHICLES if use_v3 else "歷代愛車"
@@ -276,10 +452,15 @@ def run_build_preview_plan_stage(
 
         geo_hits = [m.geo_place_name for m in members if m.geo_place_name and not m.is_home]
         if geo_hits:
-            top_place = sanitize_segment(Counter(geo_hits).most_common(1)[0][0], fallback="出遊")
+            raw_top_place = Counter(geo_hits).most_common(1)[0][0]
+            norm_place = normalize_landmark_title(raw_top_place) or raw_top_place
+            top_place = sanitize_segment(norm_place, fallback="出遊")
             is_major_dest = any(
                 tok in top_place
-                for tok in ("百貨", "高島屋", "裕隆城", "商城", "地質公園", "樂園", "動物園", "博物館", "美術館", "國家公園", "101")
+                for tok in (
+                    "百貨", "高島屋", "裕隆城", "商城", "地質公園", "樂園", "動物園",
+                    "博物院", "博物館", "美術館", "國家公園", "101", "東京威力",
+                )
             )
             should_promote = (
                 (len(members) >= 2 and is_specific_landmark_name(top_place))
@@ -300,9 +481,8 @@ def run_build_preview_plan_stage(
                 suffix = f"_{top_theme}" if (top_theme and top_theme not in top_folder) else ""
                 event_folder_map[gid] = (f"{year_prefix}/{date_prefix}_{top_folder}{suffix}", top_folder)
 
-    # 2.5 v3 Home Celebrations (慶生/除夕/抓周 -> 01_重要活動與旅遊) & Home Micro-Events (02_居家與日常紀錄/YYYY-MM/MM-DD_主題)
+    # 2.5 v3 Home Celebrations (慶生/除夕/抓周 -> 01_重要活動與旅遊)
     home_milestone_map: dict[str, tuple[str, str]] = {}
-    home_micro_topic_map: dict[str, str] = {}
     if use_v3:
         daily_candidates_by_day: dict[str, list[MediaItem]] = defaultdict(list)
         for it in items:
@@ -317,7 +497,6 @@ def run_build_preview_plan_stage(
                 daily_candidates_by_day[it.taken_at[:10]].append(it)
 
         for day_str, day_items in daily_candidates_by_day.items():
-            # Check for major family milestone/celebration at home (even >= 2 photos!)
             milestone_hits: list[str] = []
             for m in day_items:
                 combined = f"{m.event_theme} {m.subject_tag} {m.audio_transcript}"
@@ -334,22 +513,8 @@ def run_build_preview_plan_stage(
                         f"{FOLDER_EVENTS}/{yr}/{day_str}_住家_{top_ms}",
                         "住家",
                     )
-                continue
 
-            # Check for same-day home micro-event (>= home_micro_event_min_count items sharing a crisp topic)
-            if len(day_items) >= max(2, rules.home_micro_event_min_count):
-                topics = [
-                    _memory_subject_label(m, "住家", child_term)
-                    for m in day_items
-                ]
-                meaningful_topics = [t for t in topics if t and t not in {"紀錄", "小孩", "住家"}]
-                if meaningful_topics:
-                    best_topic, cnt = Counter(meaningful_topics).most_common(1)[0]
-                    if cnt >= 2:
-                        for m in day_items:
-                            home_micro_topic_map[m.relative_path] = best_topic[:18]
-
-    # 3. Assign partition, folder, and clean searchable filename for every item
+    # 3. Assign partition, single-home folder, and crisp HHMMSS-free filename for every item
     folder_seq_counter: Counter[str] = Counter()
     used_virtual_paths: set[str] = set()
 
@@ -358,6 +523,7 @@ def run_build_preview_plan_stage(
         dt = _parse_dt(it.taken_at)
         ymd = dt.strftime("%Y%m%d") if dt else "undated"
         hms = dt.strftime("%H%M%S") if dt else "000000"
+        ts_prefix = ymd if use_v3 else f"{ymd}_{hms}"
 
         if it.is_exact_dup:
             it.partition = PARTITION_EXACT_DUPLICATE
@@ -368,11 +534,11 @@ def run_build_preview_plan_stage(
         if use_v3 and it.is_near_dup:
             it.partition = PARTITION_NEAR_DUPLICATE
             it.suggested_folder = TRASH_SUBFOLDERS[PARTITION_NEAR_DUPLICATE]
-            it.suggested_filename = f"{ymd}_{hms}_{it.orig_name}"
+            it.suggested_filename = f"{ymd}_{it.orig_name}"
         elif use_v3 and it.is_live_companion:
             it.partition = PARTITION_LIVE_COMPANION
             it.suggested_folder = TRASH_SUBFOLDERS[PARTITION_LIVE_COMPANION]
-            it.suggested_filename = f"{ymd}_{hms}_{it.orig_name}"
+            it.suggested_filename = f"{ymd}_{it.orig_name}"
         elif it.is_family_issue:
             it.partition = PARTITION_FAMILY_ISSUES
             ym = dt.strftime("%Y-%m") if dt else "未定日期"
@@ -381,23 +547,23 @@ def run_build_preview_plan_stage(
             it.suggested_folder = f"{issue_root}/{ym}_{reason_tag}"
             folder_seq_counter[it.suggested_folder] += 1
             seq = folder_seq_counter[it.suggested_folder]
-            subj = _memory_subject_label(it, reason_tag, child_term)
+            subj = _memory_subject_label(it, reason_tag, child_term, rules=rules)
             mid = f"{reason_tag}_{subj}" if (subj and subj not in reason_tag and subj != "紀錄") else reason_tag
-            it.suggested_filename = f"{ymd}_{hms}_{mid}_{seq:02d}{ext}"
+            it.suggested_filename = f"{ts_prefix}_{mid}_{seq:02d}{ext}"
         elif use_v3 and it.is_screenshot:
             cat = it.screenshot_category or classify_screenshot_category("", it.subject_tag, [], it.orig_name)
             it.screenshot_category = cat
             if cat == SCREENSHOT_CAT_TEMP_JUNK or it.is_temp_junk:
                 it.partition = PARTITION_TRASH_SCREENSHOT
                 it.suggested_folder = TRASH_SUBFOLDERS[PARTITION_TRASH_SCREENSHOT]
-                it.suggested_filename = f"{ymd}_{hms}_臨時截圖_{it.orig_name}"
+                it.suggested_filename = f"{ymd}_臨時截圖_{it.orig_name}"
             else:
                 it.partition = PARTITION_SCREENSHOT_DOC
                 it.suggested_folder = SCREENSHOT_SUBFOLDERS.get(cat, SCREENSHOT_SUBFOLDERS["other_screen"])
                 folder_seq_counter[it.suggested_folder] += 1
                 seq = folder_seq_counter[it.suggested_folder]
                 subj = sanitize_segment(it.subject_tag or it.scene_tag, fallback="截圖")[:22]
-                it.suggested_filename = f"{ymd}_{hms}_{subj}_{seq:02d}{ext}"
+                it.suggested_filename = f"{ymd}_{subj}_{seq:02d}{ext}"
         elif it.media_type == "photo" and it.is_best_in_burst == 0:
             it.partition = PARTITION_CULL_BURST
             if use_v3:
@@ -417,16 +583,22 @@ def run_build_preview_plan_stage(
             folder_seq_counter[it.suggested_folder] += 1
             seq = folder_seq_counter[it.suggested_folder]
             safe_bike = sanitize_segment(it.vehicle_name, fallback="愛車")
-            subj = _memory_subject_label(it, safe_bike, child_term)
-            it.suggested_filename = f"{ymd}_{hms}_{safe_bike}_{subj}_{seq:02d}{ext}"
+            subj = _memory_subject_label(it, safe_bike, child_term, rules=rules)
+            if subj in ("", "紀錄", safe_bike):
+                it.suggested_filename = f"{ts_prefix}_{safe_bike}_{seq:02d}{ext}"
+            else:
+                it.suggested_filename = f"{ts_prefix}_{safe_bike}_{subj}_{seq:02d}{ext}"
         elif it.relative_path in home_milestone_map:
             it.partition = PARTITION_EVENT_PLACE
             folder_path, place_token = home_milestone_map[it.relative_path]
             it.suggested_folder = folder_path
             folder_seq_counter[it.suggested_folder] += 1
             seq = folder_seq_counter[it.suggested_folder]
-            subj = _memory_subject_label(it, place_token, child_term)
-            it.suggested_filename = f"{ymd}_{hms}_{place_token}_{subj}_{seq:02d}{ext}"
+            subj = _memory_subject_label(it, place_token, child_term, rules=rules)
+            if subj in ("", "紀錄", place_token):
+                it.suggested_filename = f"{ts_prefix}_{place_token}_{seq:02d}{ext}"
+            else:
+                it.suggested_filename = f"{ts_prefix}_{place_token}_{subj}_{seq:02d}{ext}"
         elif it.event_group_id in event_folder_map:
             it.partition = PARTITION_EVENT_PLACE
             folder_path, group_place = event_folder_map[it.event_group_id]
@@ -434,33 +606,38 @@ def run_build_preview_plan_stage(
             folder_seq_counter[it.suggested_folder] += 1
             seq = folder_seq_counter[it.suggested_folder]
             place_token = _effective_item_place(it, group_place)
-            subj = _memory_subject_label(it, place_token, child_term)
-            if subj == place_token or subj == "紀錄":
-                it.suggested_filename = f"{ymd}_{hms}_{place_token}_{seq:02d}{ext}"
+            subj = _memory_subject_label(it, place_token, child_term, rules=rules)
+            if subj in ("", "紀錄", place_token):
+                it.suggested_filename = f"{ts_prefix}_{place_token}_{seq:02d}{ext}"
             else:
-                it.suggested_filename = f"{ymd}_{hms}_{place_token}_{subj}_{seq:02d}{ext}"
+                it.suggested_filename = f"{ts_prefix}_{place_token}_{subj}_{seq:02d}{ext}"
         else:
             it.partition = PARTITION_LIFE_QUARTER
             if use_v3:
-                micro_topic = home_micro_topic_map.get(it.relative_path, "")
-                it.suggested_folder = _monthly_daily_folder_v3(dt, micro_topic=micro_topic)
+                ordered_p = _canonical_order_persons(_parse_person_names(it), rules)
+                if allowed_highlight_members is not None:
+                    hl_persons = [p for p in ordered_p if p in allowed_highlight_members]
+                else:
+                    hl_persons = ordered_p
+                it.suggested_folder = _daily_single_home_folder_v3(dt, hl_persons)
             else:
                 it.suggested_folder = _quarter_folder_legacy(dt)
             folder_seq_counter[it.suggested_folder] += 1
             seq = folder_seq_counter[it.suggested_folder]
             if it.is_home or it.is_other_home:
-                place_token = sanitize_segment(it.place_name or "住家", fallback="住家")
+                place_token = _clean_home_place_token(it.place_name or "住家")
             elif it.lat is None and not it.indoor_like:
                 place_token = "行車外出"
             elif it.place_name:
-                place_token = sanitize_segment(it.place_name, fallback="生活")
+                norm_p = normalize_landmark_title(it.place_name) or it.place_name
+                place_token = sanitize_segment(norm_p, fallback="生活")
             else:
                 place_token = "生活"
-            subj = _memory_subject_label(it, place_token, child_term)
-            if subj == place_token or subj == "紀錄":
-                it.suggested_filename = f"{ymd}_{hms}_{place_token}_{seq:02d}{ext}"
+            subj = _memory_subject_label(it, place_token, child_term, rules=rules)
+            if subj in ("", "紀錄", place_token):
+                it.suggested_filename = f"{ts_prefix}_{place_token}_{seq:02d}{ext}"
             else:
-                it.suggested_filename = f"{ymd}_{hms}_{place_token}_{subj}_{seq:02d}{ext}"
+                it.suggested_filename = f"{ts_prefix}_{place_token}_{subj}_{seq:02d}{ext}"
 
         vpath = f"{it.suggested_folder}/{it.suggested_filename}"
         if vpath in used_virtual_paths:
@@ -482,7 +659,11 @@ def run_build_preview_plan_stage(
     summary = {
         "batch_id": batch_id,
         "generated_at": utc_now_iso(),
-        "naming_scheme": "Scheme A v3.1 (00_人物集錦 + 01~05_主分類 + 99_回收桶, 100%重複檔不下載)" if use_v3 else "Scheme A v2.2",
+        "naming_scheme": (
+            "Scheme A v3.2 (Option A 零重複單一歸位: 01_活動完整保留 + 02_日常按成員分流, 無時分秒精簡檔名)"
+            if use_v3
+            else "Scheme A v2.2"
+        ),
         "folder_layout_version": rules.folder_layout_version,
         "all_gpu_stages_complete": all_gpu_stages_complete,
         "total_items": len(items),
@@ -501,14 +682,76 @@ def run_build_preview_plan_stage(
     return summary
 
 
+def _refresh_stale_event_places(
+    items: list[MediaItem],
+    geocoder: CachedReverseGeocoder | None = None,
+) -> None:
+    """Upgrade legacy utility/minor event place names via VLM sign fusion and optional v4 geocoder lookup."""
+    groups: dict[str, list[MediaItem]] = defaultdict(list)
+    for it in items:
+        if it.is_kept_media and it.event_group_id and not it.is_home and not it.is_custom_place and not it.is_screenshot:
+            groups[it.event_group_id].append(it)
+
+    for _gid, members in sorted(groups.items()):
+        cur_geo = next((m.geo_place_name for m in members if m.geo_place_name), "")
+        needs_upgrade = (
+            not cur_geo
+            or is_utility_or_generic_building(cur_geo)
+            or any(w in cur_geo for w in _MINOR_STALE_GEO_WORDS)
+            or not is_specific_landmark_name(cur_geo)
+        )
+        if not needs_upgrade:
+            continue
+
+        upgraded = ""
+        # 1. Offline VLM sign fusion (e.g. '東京威力科創股份' -> '新竹東京威力')
+        for m in members:
+            raw_h = (m.place_hint or "").strip()
+            if not raw_h or raw_h in _REDUNDANT_FILENAME_SUBZONES:
+                continue
+            norm_h = normalize_landmark_title(raw_h)
+            if (
+                len(norm_h) >= 4
+                and norm_h not in _REDUNDANT_FILENAME_SUBZONES
+                and not is_road_or_address_only(norm_h)
+                and not is_utility_or_generic_building(norm_h)
+            ):
+                if norm_h == "東京威力" and (
+                    any(24.70 < (x.lat or 0.0) < 24.85 for x in members)
+                    or "新竹" in cur_geo
+                    or "科園" in cur_geo
+                ):
+                    upgraded = "新竹東京威力"
+                else:
+                    upgraded = norm_h
+                break
+
+        # 2. Optional live/cached v4 geocoder refresh for minor pavilions ('故事館' -> '台北美術館', '後樂園' -> '故宮博物院')
+        if not upgraded and geocoder is not None:
+            gps_pts = [(m.lat, m.lon) for m in members if m.lat is not None and m.lon is not None]
+            if gps_pts:
+                rep_lat = float(median([p[0] for p in gps_pts if p[0] is not None]))
+                rep_lon = float(median([p[1] for p in gps_pts if p[1] is not None]))
+                resolved = geocoder.resolve(rep_lat, rep_lon)
+                if resolved and not is_utility_or_generic_building(resolved):
+                    upgraded = resolved
+
+        if upgraded:
+            for m in members:
+                if not m.is_home and not m.is_custom_place:
+                    m.geo_place_name = upgraded
+                    m.place_name = upgraded
+
+
 def reapply_roster_and_rebuild_plan(
     items: list[MediaItem],
     working_dir: Path,
     rules: OrganizerRules,
     batch_id: str,
     vehicle_cluster_overrides: dict[str, tuple[str, bool]] | None = None,
+    geocoder: CachedReverseGeocoder | None = None,
 ) -> dict:
-    """Instant (<0.2s) re-mapping of family member names & 2-wheeler names without re-running GPU stages!"""
+    """Instant (<0.2s) re-mapping of family member names, 2-wheeler names & Option A single-home routing!"""
     from colab.stages.face_clustering import resolve_item_person_names
 
     v_map = vehicle_cluster_overrides or {}
@@ -530,6 +773,8 @@ def reapply_roster_and_rebuild_plan(
                 it.vehicle_name = bname.strip()
             elif not is_own:
                 it.vehicle_name = ""
+
+    _refresh_stale_event_places(items, geocoder=geocoder)
 
     return run_build_preview_plan_stage(
         batch_id=batch_id,

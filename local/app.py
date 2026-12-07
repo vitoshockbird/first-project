@@ -391,7 +391,7 @@ class PhotoOrganizerWorkbench:
         h3 = tk.Frame(in3, bg=CLR_CARD)
         h3.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(h3, text="3. 下載回本機與刪舊檔對帳", style="Section.TLabel").pack(side=tk.LEFT)
-        self.final_stats_var = tk.StringVar(value="下載時自動排除 100% 重複檔，並自動建立 00_人物成長集錦 硬連結")
+        self.final_stats_var = tk.StringVar(value="自動排除 100% 重複檔；出遊完整保留於活動夾，日常照按成員單一歸位不重複")
         ttk.Label(h3, textvariable=self.final_stats_var, style="Muted.TLabel").pack(side=tk.RIGHT)
 
         dl_row = tk.Frame(in3, bg=CLR_CARD)
@@ -896,16 +896,18 @@ class PhotoOrganizerWorkbench:
         def task() -> None:
             self.set_live_status("run", f"正在從雲端下載分類相簿至：{dest} ...", progress_pct=20)
             out = self.sync_client.download_final_library(dest, enforce_daily_cap=True)
-            self.set_live_status("run", "正在建立 00_人物成長集錦 硬連結（不佔額外硬碟空間）...", progress_pct=88)
+            self.set_live_status("run", "正在套用成員名冊與零重複單一歸位...", progress_pct=88)
             rules = load_rules(Path(self.config.rules_config_path))
             hl_stats = rebuild_people_highlight_hardlinks(
                 out,
                 rules=rules,
                 review_cache_root=Path(self.config.local_review_cache_root),
+                refresh_geocoding=True,
             )
-            total_hl = hl_stats.pop("_total_links", 0)
+            hl_stats.pop("_total_links", None)
+            hl_stats.pop("_total_routed", None)
             member_summary = "、".join(f"{k} {v} 筆" for k, v in hl_stats.items()) or "尚未設定成員名冊"
-            done_msg = f"下載完成：{out}（人物集錦共連結 {total_hl} 筆：{member_summary}）"
+            done_msg = f"下載完成：{out}（成員辨識歸位：{member_summary}）"
             self.set_live_status("done", done_msg, progress_pct=100)
             self.add_activity(done_msg, level="ok")
 
@@ -1208,7 +1210,7 @@ class PhotoOrganizerWorkbench:
 
             dlg.destroy()
 
-            # Immediately update any already-downloaded local final_library & build 00_人物成長集錦 hardlinks!
+            # Immediately apply Option A zero-duplication single-home routing & clean filenames on local final_library!
             local_lib = Path(self.final_dest_var.get().strip() or self.config.local_final_download_root)
             hl_note = ""
             if local_lib.exists():
@@ -1217,13 +1219,15 @@ class PhotoOrganizerWorkbench:
                         local_lib,
                         rules=rules,
                         review_cache_root=Path(self.config.local_review_cache_root),
+                        refresh_geocoding=True,
                     )
-                    total_hl = hl_stats.pop("_total_links", 0)
-                    if total_hl > 0:
+                    hl_stats.pop("_total_links", None)
+                    hl_stats.pop("_total_routed", None)
+                    if hl_stats:
                         m_txt = "、".join(f"{k} {v} 筆" for k, v in hl_stats.items())
-                        hl_note = f"｜本機人物集錦已同步建立 {total_hl} 筆（{m_txt}）"
+                        hl_note = f"｜本機相簿已同步單一歸位（{m_txt}）"
                 except Exception as exc:
-                    self.add_activity(f"更新本機硬連結失敗：{exc}", level="err")
+                    self.add_activity(f"同步本機相簿歸位失敗：{exc}", level="err")
 
             done_txt = f"已儲存點名設定（共 {len(rules.people_roster)} 位家庭成員）{hl_note}"
             self.set_live_status("done", done_txt, progress_pct=100)
