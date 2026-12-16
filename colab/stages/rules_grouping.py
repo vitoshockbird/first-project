@@ -385,7 +385,7 @@ def run_rules_and_grouping_stage(
                 else (sorted_days[0] if sorted_days else "未定日期")
             )
             thumbs: list[str] = []
-            for m in cluster[:4]:
+            for m in sorted(cluster, key=lambda x: (-x.yolo_vehicle_area_ratio, x.relative_path))[:4]:
                 stem = hashlib.sha1(m.relative_path.encode("utf-8")).hexdigest()[:14]
                 rel_vt = f"{DIR_THUMBS_VEHICLES}/{stem}.jpg"
                 if (working_dir / rel_vt).exists():

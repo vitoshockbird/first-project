@@ -685,8 +685,13 @@ class TestV31DualTrackAndRoster(unittest.TestCase):
                 MediaItem(relative_path="w3.jpg", orig_name="w3.jpg", taken_at="2024-09-01T00:03:24", lat=25.1367, lon=121.5428, event_group_id="E_MIX", geo_place_name="台北北投", place_name="台北北投", subject_tag="夜間騎車", is_kept_media=True, is_best_in_burst=1),
                 MediaItem(relative_path="rope.jpg", orig_name="rope.jpg", taken_at="2024-09-01T11:53:32", lat=None, lon=None, event_group_id="E_MIX", geo_place_name="台北北投", place_name="台北北投", subject_tag="小孩拉繩索", is_kept_media=True, is_best_in_burst=1),
                 MediaItem(relative_path="ntsec.jpg", orig_name="ntsec.jpg", taken_at="2024-09-01T12:02:30", lat=25.0963, lon=121.5166, event_group_id="E_NTSEC", geo_place_name="台灣科學教育館", place_name="台灣科學教育館", subject_tag="小孩與消防員玩偶", is_kept_media=True, is_best_in_burst=1),
-                # Red TVS RR310: VLM '紅色跑車' + cluster shot + DMV registration + night ride series
-                MediaItem(relative_path="r_shop.jpg", orig_name="r_shop.jpg", taken_at="2024-09-01T15:56:11", lat=25.1110, lon=121.5305, subject_tag="紅色跑車停車", is_kept_media=True, is_best_in_burst=1),
+                # 4-wheel red Jaguar F-Type sports car (YOLO two_wheeler_only -> yolo_has_vehicle=False): MUST NOT enter bike garage!
+                MediaItem(relative_path="f_type.jpg", orig_name="f_type.jpg", taken_at="2024-09-01T15:56:11", lat=25.1110, lon=121.5305, subject_tag="紅色跑車停車", yolo_has_vehicle=False, is_kept_media=True, is_best_in_burst=1),
+                # Incidental background street scooter during kid outing that slipped into VEH_CLU_001: MUST be stripped!
+                MediaItem(relative_path="park_kid1.jpg", orig_name="park_kid1.jpg", taken_at="2024-08-31T17:10:00", lat=25.1190, lon=121.5290, event_group_id="E_PARK", geo_place_name="士林天母公園", place_name="士林天母公園", subject_tag="小孩玩滑梯", face_cluster_ids_json='["FACE_003"]', is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="park_kid2.jpg", orig_name="park_kid2.jpg", taken_at="2024-08-31T17:12:00", lat=25.1190, lon=121.5290, event_group_id="E_PARK", geo_place_name="士林天母公園", place_name="士林天母公園", subject_tag="小孩散步", face_cluster_ids_json='["FACE_004"]', is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="bg_scooter.jpg", orig_name="bg_scooter.jpg", taken_at="2024-08-31T17:13:46", lat=25.1190, lon=121.5290, event_group_id="E_PARK", geo_place_name="士林天母公園", place_name="士林天母公園", subject_tag="人等餐點", yolo_has_vehicle=True, yolo_vehicle_label="motorcycle", yolo_vehicle_conf=0.80, yolo_vehicle_area_ratio=0.1398, vehicle_cluster_id="VEH_CLU_001", is_kept_media=True, is_best_in_burst=1),
+                # Red TVS RR310: real YOLO-detected motorcycle + DMV registration + night ride series
                 MediaItem(relative_path="r_day.jpg", orig_name="r_day.jpg", taken_at="2024-09-03T16:04:10", lat=25.0049, lon=121.3000, subject_tag="紅色跑車停街頭", yolo_has_vehicle=True, yolo_vehicle_label="motorcycle", yolo_vehicle_conf=0.92, yolo_vehicle_area_ratio=0.43, vehicle_cluster_id="VEH_CLU_001", is_kept_media=True, is_best_in_burst=1),
                 MediaItem(relative_path="r_dmv.jpg", orig_name="r_dmv.jpg", taken_at="2024-09-03T16:07:38", lat=25.0050, lon=121.3000, subject_tag="機車新領牌照登記", is_kept_media=True, is_best_in_burst=1),
                 MediaItem(relative_path="r_night1.jpg", orig_name="r_night1.jpg", taken_at="2024-09-07T00:06:26", lat=25.1359, lon=121.5423, subject_tag="紅色機車夜間停車場", yolo_has_vehicle=True, yolo_vehicle_label="motorcycle", yolo_vehicle_conf=0.90, yolo_vehicle_area_ratio=0.25, vehicle_cluster_id="VEH_CLU_003", is_kept_media=True, is_best_in_burst=1),
@@ -724,8 +729,17 @@ class TestV31DualTrackAndRoster(unittest.TestCase):
                 self.assertEqual(by_rel[wk].partition, PARTITION_VEHICLE_HISTORY)
                 self.assertEqual(by_rel[wk].suggested_folder, "03_歷代愛車紀錄/2024_Street_Triple_675")
 
-            # Red sportbike day + '紅色跑車' + DMV registration + night series unified into TVS RR310!
-            for rk in ("r_shop.jpg", "r_day.jpg", "r_dmv.jpg", "r_night1.jpg", "r_night2.jpg"):
+            # 4-wheel red Jaguar F-Type sports car (no YOLO two-wheeler) MUST stay out of 03_歷代愛車紀錄!
+            self.assertNotEqual(by_rel["f_type.jpg"].partition, PARTITION_VEHICLE_HISTORY)
+            self.assertEqual(by_rel["f_type.jpg"].vehicle_name, "")
+
+            # Incidental street scooter during kid park outing MUST be stripped from VEH_CLU_001!
+            self.assertNotEqual(by_rel["bg_scooter.jpg"].partition, PARTITION_VEHICLE_HISTORY)
+            self.assertEqual(by_rel["bg_scooter.jpg"].vehicle_name, "")
+            self.assertEqual(by_rel["bg_scooter.jpg"].vehicle_cluster_id, "")
+
+            # Red sportbike day + DMV registration + night series unified into TVS RR310!
+            for rk in ("r_day.jpg", "r_dmv.jpg", "r_night1.jpg", "r_night2.jpg"):
                 self.assertEqual(by_rel[rk].partition, PARTITION_VEHICLE_HISTORY)
                 self.assertEqual(by_rel[rk].suggested_folder, "03_歷代愛車紀錄/2024_TVS_RR310")
 

@@ -54,7 +54,7 @@ _CALM_REJECTION_WORDS = (
 )
 _PRIVATE_HOME_ONLY_SUBJECT_WORDS = ("洗澡", "泡澡", "浴盆", "浴缸", "浴室", "刷牙", "穿睡衣")
 _BIKE_SESSION_SUBJECT_CUES = (
-    "機車", "摩托車", "重機", "檔車", "跑車", "騎車", "騎行",
+    "機車", "摩托車", "重機", "檔車", "騎車", "騎行",
     "夜晚街道", "夜間停車場", "牌照", "手把", "附包", "標籤",
 )
 _CALM_SUBJECT_HINTS = ("玩耍", "玩玩具", "雕像前", "滑梯", "喝飲料", "睡覺", "微笑", "整理玩具", "看書")
@@ -851,8 +851,9 @@ def propagate_two_wheeler_riding_sessions(
     working_dir: Path,
     rules: OrganizerRules | None = None,
 ) -> None:
-    """Unify same-paint bike clusters across day/night rides, rescue VLM '紅色跑車' sportbike misnomers,
-    and propagate confirmed `vehicle_name` across continuous solo motorcycle riding/shoot sessions (<=45 min).
+    """Strip incidental background scooters, prune stale vehicle_discovery thumbnails,
+    and propagate confirmed `vehicle_name` across continuous solo motorcycle riding/shoot sessions.
+    Never pulls no-YOLO 4-wheel cars/sports cars (e.g. '紅色跑車') into 03_歷代愛車紀錄.
     """
     del rules
     # 1. Strip incidental low-area street-food/kid-outing background scooters out of vehicle clusters
@@ -862,7 +863,11 @@ def propagate_two_wheeler_riding_sessions(
             by_event[it.event_group_id].append(it)
 
     for it in items:
-        if it.vehicle_tier in (0, 3) and it.yolo_vehicle_area_ratio < 0.18:
+        if not it.yolo_has_vehicle and it.vehicle_name and "跑車" in (it.subject_tag or ""):
+            it.vehicle_name = ""
+            it.vehicle_tier = 0
+            continue
+        if it.vehicle_tier in (0, 2, 3) and it.yolo_vehicle_area_ratio < 0.18 and it.vehicle_cluster_id:
             subj = it.subject_tag or ""
             is_bike_subj = any(k in subj for k in _BIKE_SESSION_SUBJECT_CUES)
             ev_peers = by_event.get(it.event_group_id, [])
@@ -873,47 +878,55 @@ def propagate_two_wheeler_riding_sessions(
                 it.vehicle_cluster_id = ""
                 it.vehicle_tier3_candidate = False
 
-    # 2. Index confirmed bike names & dominant paint colors
-    confirmed_anchors: list[tuple[datetime, str, str]] = []
-    for it in items:
-        if it.vehicle_name and not it.is_exact_dup and not it.is_near_dup:
-            dt = _parse_iso_dt(it.taken_at)
-            if dt is not None:
-                col = infer_item_bike_paint_color(it, working_dir)
-                confirmed_anchors.append((dt, it.vehicle_name, col))
+    # 1b. Keep vehicle_discovery.json thumbnails & counts in sync with surviving cluster members
+    # (ranks largest hero motorcycle crop first and drops stripped street scooters from cover thumbs)
+    vdisc_path = working_dir / FILE_VEHICLE_DISCOVERY
+    if vdisc_path.exists():
+        try:
+            vdisc_list = read_json(vdisc_path)
+            if isinstance(vdisc_list, list):
+                by_vcid: dict[str, list[MediaItem]] = defaultdict(list)
+                for it in items:
+                    if it.vehicle_cluster_id and not it.is_exact_dup and not it.is_near_dup:
+                        by_vcid[it.vehicle_cluster_id].append(it)
+                updated_vdisc: list[dict[str, Any]] = []
+                for entry in vdisc_list:
+                    if not isinstance(entry, dict):
+                        continue
+                    cid = str(entry.get("cluster_id") or "")
+                    members = by_vcid.get(cid, [])
+                    if not members:
+                        continue
+                    ranked_m = sorted(members, key=lambda m: (-m.yolo_vehicle_area_ratio, m.relative_path))
+                    thumbs: list[str] = []
+                    for m in ranked_m[:4]:
+                        stem = hashlib.sha1(m.relative_path.encode("utf-8")).hexdigest()[:14]
+                        rel_vt = f"{DIR_THUMBS_VEHICLES}/{stem}.jpg"
+                        if (working_dir / rel_vt).exists():
+                            thumbs.append(rel_vt)
+                        elif m.grid_thumb_rel:
+                            thumbs.append(m.grid_thumb_rel)
+                    distinct_days = sorted({
+                        dt.date().isoformat()
+                        for m in members
+                        if (dt := _parse_iso_dt(m.taken_at)) is not None
+                    })
+                    span_txt = (
+                        f"{distinct_days[0]} ~ {distinct_days[-1]}"
+                        if len(distinct_days) >= 2
+                        else (distinct_days[0] if distinct_days else str(entry.get("date_span") or "未定日期"))
+                    )
+                    entry["occurrence_count"] = len(members)
+                    entry["distinct_days"] = max(1, len(distinct_days))
+                    entry["date_span"] = span_txt
+                    if thumbs:
+                        entry["sample_thumbs"] = thumbs
+                    updated_vdisc.append(entry)
+                write_json_atomic(vdisc_path, updated_vdisc)
+        except Exception:
+            pass
 
-    # 3. Rescue full-fairing sportbike shots where VLM wrote '紅色跑車' / '白色跑車' (excluding 4-wheel YOLO 'car'!)
-    for it in items:
-        if (
-            it.is_exact_dup
-            or it.is_near_dup
-            or it.is_screenshot
-            or it.is_family_issue
-            or it.vehicle_name
-            or it.yolo_vehicle_label == "car"
-            or _item_has_family_faces(it)
-        ):
-            continue
-        subj = it.subject_tag or ""
-        dt = _parse_iso_dt(it.taken_at)
-        if dt is None:
-            continue
-        wanted_col = "red" if "紅色跑車" in subj else ("white" if "白色跑車" in subj else "")
-        if not wanted_col:
-            continue
-        best_bike = ""
-        best_gap = float("inf")
-        for a_dt, bname, a_col in confirmed_anchors:
-            gap = abs((dt - a_dt).total_seconds())
-            if gap <= 21 * 86400.0 and (a_col == wanted_col or a_col == "other") and gap < best_gap:
-                best_gap = gap
-                best_bike = bname
-        if best_bike:
-            it.vehicle_name = best_bike
-            it.vehicle_tier = 2
-            confirmed_anchors.append((dt, best_bike, wanted_col))
-
-    # 4. Chained forward + backward propagation across continuous solo motorcycle riding/detail sessions (<=45 min)
+    # 2. Chained forward + backward propagation across continuous solo motorcycle riding/detail sessions (<=90 min)
     solo_candidates = sorted(
         [
             it
@@ -937,8 +950,10 @@ def propagate_two_wheeler_riding_sessions(
             if cand.vehicle_name:
                 continue
             subj = cand.subject_tag or ""
+            if "汽車" in subj or ("跑車" in subj and not cand.yolo_has_vehicle):
+                continue
             is_moto_related = cand.yolo_has_vehicle or any(k in subj for k in _BIKE_SESSION_SUBJECT_CUES)
-            if not is_moto_related or "汽車" in subj:
+            if not is_moto_related:
                 continue
             c_dt = _parse_iso_dt(cand.taken_at)
             assert c_dt is not None
