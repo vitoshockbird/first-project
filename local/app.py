@@ -19,6 +19,7 @@ import shutil
 from statistics import median
 import subprocess
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -110,6 +111,9 @@ class PhotoOrganizerWorkbench:
         self.is_busy = False
         self.is_polling = False
         self._poll_job_id: str | None = None
+        self._task_started_at: float | None = None
+        self._base_run_headline: str = ""
+        self._heartbeat_job_id: str | None = None
 
         # Optional spot-check state (opened on-demand in a clean popup window)
         self.active_review_dir: Path | None = None
@@ -454,10 +458,25 @@ class PhotoOrganizerWorkbench:
         self.activity_text.tag_configure("info", foreground="#CBD5E1")
 
     # ------------------------------------------------------------------
-    # Instant Live Status Feedback Engine
+    # Instant Live Status Feedback Engine + 1s Elapsed Heartbeat
     # ------------------------------------------------------------------
+    def _format_elapsed_prefix(self) -> str:
+        if self._task_started_at is None:
+            return ""
+        sec = max(0, int(time.monotonic() - self._task_started_at))
+        m, s = divmod(sec, 60)
+        return f"[{m:02d}:{s:02d}] "
+
+    def _tick_heartbeat(self) -> None:
+        self._heartbeat_job_id = None
+        if not self.is_busy or self._task_started_at is None:
+            return
+        if self._base_run_headline:
+            self.status_headline_var.set(f"{self._format_elapsed_prefix()}{self._base_run_headline}")
+        self._heartbeat_job_id = self.root.after(1000, self._tick_heartbeat)
+
     def set_live_status(self, mode: str, headline: str, progress_pct: float | None = None) -> None:
-        """Immediately update top status badge, headline, and progress bar for clear visual feedback."""
+        """Immediately update top status badge, headline (with live elapsed clock), and progress bar."""
         styles = {
             "idle": (" 待命 ", "#E2E8F0", "#334155", "Live.Horizontal.TProgressbar"),
             "run": (" 執行中 ", CLR_PRIMARY, "#FFFFFF", "Live.Horizontal.TProgressbar"),
@@ -468,7 +487,20 @@ class PhotoOrganizerWorkbench:
 
         def _apply() -> None:
             self.status_badge.configure(text=badge_txt, bg=bg_col, fg=fg_col)
-            self.status_headline_var.set(headline)
+            if mode == "run" and self.is_busy:
+                self._base_run_headline = headline
+                if self._task_started_at is None:
+                    self._task_started_at = time.monotonic()
+                self.status_headline_var.set(f"{self._format_elapsed_prefix()}{headline}")
+                if self._heartbeat_job_id is None:
+                    self._heartbeat_job_id = self.root.after(1000, self._tick_heartbeat)
+            else:
+                self._base_run_headline = ""
+                if self._heartbeat_job_id is not None:
+                    self.root.after_cancel(self._heartbeat_job_id)
+                    self._heartbeat_job_id = None
+                self.status_headline_var.set(headline)
+
             self.live_prog_bar.configure(style=bar_style)
             if progress_pct is None:
                 if mode == "run":
@@ -480,7 +512,6 @@ class PhotoOrganizerWorkbench:
             else:
                 self.live_prog_bar.stop()
                 self.live_prog_bar.configure(mode="determinate", value=max(0.0, min(100.0, progress_pct)))
-            self.root.update_idletasks()
 
         if threading.current_thread() is threading.main_thread():
             _apply()
@@ -493,7 +524,6 @@ class PhotoOrganizerWorkbench:
 
         def _upd() -> None:
             btn.configure(text=busy_text if busy else idle_text, state=tk.DISABLED if busy else tk.NORMAL)
-            self.root.update_idletasks()
 
         if threading.current_thread() is threading.main_thread():
             _upd()
@@ -512,14 +542,25 @@ class PhotoOrganizerWorkbench:
 
         self.root.after(0, _insert)
 
+    @staticmethod
+    def _parse_rclone_oneline_stats(line: str) -> tuple[float | None, str]:
+        """Parse rclone `--stats-one-line` into `(pct, clean_chinese_summary)`."""
+        m_pct = re.search(r"(\d+)%", line)
+        pct = float(m_pct.group(1)) if m_pct else None
+        raw = line.split("Transferred:", 1)[-1].strip() if "Transferred:" in line else line.strip()
+        # Extract xfr#done/total when present
+        m_xfr = re.search(r"xfr#(\d+)/(\d+)", raw)
+        file_part = f"已完成 {m_xfr.group(1)}/{m_xfr.group(2)} 檔｜" if m_xfr else ""
+        cleaned = re.sub(r"\s*\(xfr#[^)]*\)", "", raw)
+        cleaned = cleaned.replace("ETA -", "計算剩餘時間中").replace("ETA ", "剩餘 ")
+        return pct, f"雲端傳輸中（{file_part}{cleaned}）"
+
     def _on_rclone_log(self, message: str) -> None:
         if message.startswith("$ "):
             return
-        # Update live headline smoothly if rclone outputs transfer percentage
-        if "Transferred:" in message and "%" in message:
-            m = re.search(r"(\d+)%", message)
-            pct = float(m.group(1)) if m else None
-            self.set_live_status("run", f"雲端傳輸中：{message}", progress_pct=pct)
+        if ("Transferred:" in message or "ETA" in message) and "%" in message:
+            pct, friendly = self._parse_rclone_oneline_stats(message)
+            self.set_live_status("run", friendly, progress_pct=pct)
             return
         if any(k in message for k in ("[錯誤]", "[歸檔失敗]", "[逾時]", "[警告]")):
             self.add_activity(message, level="err")
@@ -548,9 +589,10 @@ class PhotoOrganizerWorkbench:
         else:
             if self.is_busy:
                 if not silent:
-                    self.set_live_status("run", f"尚有任務執行中，請稍候（目前點擊：{task_name}）")
+                    self.set_live_status("run", f"目前正在執行其他任務，請稍候（剛點擊：{task_name}）")
                 return False
             self.is_busy = True
+            self._task_started_at = time.monotonic()
             if btn is not None:
                 self._set_button_busy(btn, True, idle_text, busy_text)
             if not silent:
@@ -562,6 +604,7 @@ class PhotoOrganizerWorkbench:
             except Exception as exc:
                 self.add_activity(f"{task_name}失敗：{exc}", level="err")
                 if not silent:
+                    self._task_started_at = None
                     self.set_live_status("err", f"{task_name}失敗：{exc}", progress_pct=0)
                     self.root.after(0, lambda err=str(exc): messagebox.showerror(task_name, err))
             finally:
@@ -569,6 +612,7 @@ class PhotoOrganizerWorkbench:
                     self.is_polling = False
                 else:
                     self.is_busy = False
+                    self._task_started_at = None
                     if btn is not None:
                         self._set_button_busy(btn, False, idle_text, busy_text)
                 self.root.after(0, self._refresh_quota_text)
@@ -763,6 +807,7 @@ class PhotoOrganizerWorkbench:
 
             cache_root = Path(self.config.local_review_cache_root)
             newly_finished: list[str] = []
+            need_light_bundle: list[str] = []
             running_batch: CloudBatchOverview | None = None
 
             for b in batches:
@@ -772,25 +817,28 @@ class PhotoOrganizerWorkbench:
                     self.notified_finished_batches.add(b.batch_id)
 
                 if self.config.auto_download_done_bundle and b.has_done_flag and b.batch_id not in self.auto_downloaded_batches:
-                    if (cache_root / b.batch_id / FILE_DONE_FLAG).exists():
+                    if (cache_root / b.batch_id / FILE_DONE_FLAG).exists() and (
+                        cache_root / b.batch_id / FILE_CATALOG_DB
+                    ).exists():
                         self.auto_downloaded_batches.add(b.batch_id)
                     else:
-                        self.sync_client.download_review_bundle(b.batch_id, cache_root)
-                        self.auto_downloaded_batches.add(b.batch_id)
+                        need_light_bundle.append(b.batch_id)
 
                 if (b.has_archived_flag or b.has_done_flag) and b.batch_id not in self.notified_finished_batches:
                     self.notified_finished_batches.add(b.batch_id)
                     newly_finished.append(b.batch_id)
 
+            # 1. Update status banner IMMEDIATELY so UI never stalls while syncing metadata!
             if running_batch is not None:
                 pct = (
                     (running_batch.processed_count / running_batch.total_count * 100.0)
                     if running_batch.total_count > 0
                     else None
                 )
+                eta_hint = f"｜剩餘 {running_batch.eta_text}" if running_batch.eta_text and running_batch.eta_text != "-" else ""
                 self.set_live_status(
                     "run",
-                    f"雲端分析執行中：{running_batch.batch_id}（{running_batch.current_stage}｜{running_batch.processed_count}/{running_batch.total_count}）",
+                    f"雲端分析執行中：{running_batch.batch_id}（{running_batch.current_stage}｜{running_batch.processed_count}/{running_batch.total_count}{eta_hint}）",
                     progress_pct=pct,
                 )
             elif newly_finished:
@@ -810,6 +858,16 @@ class PhotoOrganizerWorkbench:
                 self.set_live_status("err", f"雲端批次失敗：{b0.batch_id}（{b0.notes or '請查看 Colab 輸出'}）", progress_pct=0)
             elif not silent:
                 self.set_live_status("done", f"雲端狀態更新完成（目前共 {len(batches)} 個批次）", progress_pct=100)
+
+            # 2. Fetch lightweight metadata & avatar rosters (~2s; skips hundreds of grid thumbs during auto-poll!)
+            for bid in need_light_bundle:
+                if self.is_busy and silent:
+                    break
+                try:
+                    self.sync_client.download_light_metadata_bundle(bid, cache_root)
+                    self.auto_downloaded_batches.add(bid)
+                except Exception:
+                    pass
 
         self._run_in_background(
             "更新雲端進度",
@@ -894,15 +952,16 @@ class PhotoOrganizerWorkbench:
             return
 
         def task() -> None:
-            self.set_live_status("run", f"正在從雲端下載分類相簿至：{dest} ...", progress_pct=20)
+            self.set_live_status("run", f"正在準備下載雲端分類相簿至：{dest} ...", progress_pct=5)
             out = self.sync_client.download_final_library(dest, enforce_daily_cap=True)
-            self.set_live_status("run", "正在套用成員名冊與零重複單一歸位...", progress_pct=88)
+            self.set_live_status("run", "正在套用成員名冊、愛車歸檔與零重複單一歸位...", progress_pct=90)
             rules = load_rules(Path(self.config.rules_config_path))
             hl_stats = rebuild_people_highlight_hardlinks(
                 out,
                 rules=rules,
                 review_cache_root=Path(self.config.local_review_cache_root),
                 refresh_geocoding=True,
+                progress_cb=lambda msg: self.set_live_status("run", msg, progress_pct=94),
             )
             hl_stats.pop("_total_links", None)
             hl_stats.pop("_total_routed", None)
@@ -930,8 +989,12 @@ class PhotoOrganizerWorkbench:
         new_lib = Path(self.final_dest_var.get().strip() or self.config.local_final_download_root)
 
         def task() -> None:
-            self.set_live_status("run", f"正在逐檔核對 SHA-256 指紋：{old_dir.name} ...", progress_pct=45)
-            rep = audit_old_source_safe_to_delete(old_dir, new_lib)
+            def _on_audit_prog(done_i: int, tot_i: int, msg: str) -> None:
+                pct = (done_i / tot_i * 100.0) if tot_i > 0 else 50.0
+                self.set_live_status("run", msg, progress_pct=pct)
+
+            self.set_live_status("run", f"正在建立新相簿庫 SHA-256 索引並核對：{old_dir.name} ...", progress_pct=5)
+            rep = audit_old_source_safe_to_delete(old_dir, new_lib, progress_cb=_on_audit_prog)
             saved_mb = rep.reclaimed_duplicate_bytes / (1024 * 1024)
             if rep.is_safe_to_delete:
                 short_ok = f"通過：共 {rep.total_source_files} 檔全數落地（含重複 {saved_mb:.1f} MB），舊檔可安心刪除"
@@ -1210,37 +1273,40 @@ class PhotoOrganizerWorkbench:
 
             dlg.destroy()
 
-            # Immediately apply Option A zero-duplication single-home routing & clean filenames on local final_library!
+            # Run local library sync + cloud roster upload in background thread so UI never freezes!
             local_lib = Path(self.final_dest_var.get().strip() or self.config.local_final_download_root)
-            hl_note = ""
-            if local_lib.exists():
-                try:
-                    hl_stats = rebuild_people_highlight_hardlinks(
-                        local_lib,
-                        rules=rules,
-                        review_cache_root=Path(self.config.local_review_cache_root),
-                        refresh_geocoding=True,
-                    )
-                    hl_stats.pop("_total_links", None)
-                    hl_stats.pop("_total_routed", None)
-                    if hl_stats:
-                        m_txt = "、".join(f"{k} {v} 筆" for k, v in hl_stats.items())
-                        hl_note = f"｜本機相簿已同步單一歸位（{m_txt}）"
-                except Exception as exc:
-                    self.add_activity(f"同步本機相簿歸位失敗：{exc}", level="err")
 
-            done_txt = f"已儲存點名設定（共 {len(rules.people_roster)} 位家庭成員）{hl_note}"
-            self.set_live_status("done", done_txt, progress_pct=100)
-            self.add_activity(done_txt, level="ok")
-            self._run_in_background(
-                "同步點名設定",
-                lambda: self.sync_client.upload_rosters_and_rules(
+            def _sync_roster_bg() -> None:
+                hl_note = ""
+                if local_lib.exists():
+                    self.set_live_status("run", "正在套用最新成員與愛車名冊至本機相簿...", progress_pct=40)
+                    try:
+                        hl_stats = rebuild_people_highlight_hardlinks(
+                            local_lib,
+                            rules=rules,
+                            review_cache_root=Path(self.config.local_review_cache_root),
+                            refresh_geocoding=True,
+                            progress_cb=lambda msg: self.set_live_status("run", msg, progress_pct=65),
+                        )
+                        hl_stats.pop("_total_links", None)
+                        hl_stats.pop("_total_routed", None)
+                        if hl_stats:
+                            m_txt = "、".join(f"{k} {v} 筆" for k, v in hl_stats.items())
+                            hl_note = f"｜本機相簿已同步單一歸位（{m_txt}）"
+                    except Exception as exc:
+                        self.add_activity(f"同步本機相簿歸位失敗：{exc}", level="err")
+
+                self.set_live_status("run", "正在將成員與愛車點名設定同步至雲端...", progress_pct=85)
+                self.sync_client.upload_rosters_and_rules(
                     rules_path,
                     face_roster_path=face_roster_path,
                     vehicle_roster_path=veh_roster_path if veh_override_dict else None,
-                ),
-                silent=True,
-            )
+                )
+                done_txt = f"已儲存並同步點名設定（共 {len(rules.people_roster)} 位家庭成員）{hl_note}"
+                self.set_live_status("done", done_txt, progress_pct=100)
+                self.add_activity(done_txt, level="ok")
+
+            self._run_in_background("儲存並同步點名設定", _sync_roster_bg)
 
         ttk.Button(foot, text="儲存設定", style="Success.TButton", command=on_save).pack(side=tk.RIGHT, padx=(8, 0))
         ttk.Button(foot, text="關閉", style="Outline.TButton", command=dlg.destroy).pack(side=tk.RIGHT)
@@ -1273,17 +1339,20 @@ class PhotoOrganizerWorkbench:
             return
 
         local_dir = cache_root / batch_id
-        if (local_dir / FILE_CATALOG_DB).exists():
-            self._load_review_directory(local_dir, batch_id)
-            self._show_spot_check_window()
-            return
+        has_db = (local_dir / FILE_CATALOG_DB).exists()
+        has_grid_thumbs = (local_dir / "thumbs" / "grid").exists() and any((local_dir / "thumbs" / "grid").iterdir())
 
         def task() -> None:
-            downloaded = self.sync_client.download_review_bundle(batch_id, cache_root)
-            self.set_live_status("done", f"已下載批次 {batch_id} 預覽資料", progress_pct=100)
-            self.root.after(0, lambda d=downloaded, bid=batch_id: (self._load_review_directory(d, bid), self._show_spot_check_window()))
+            target_dir = local_dir
+            if not has_db or (batch_id in self.cloud_batches and not has_grid_thumbs):
+                self.set_live_status("run", f"正在下載批次 {batch_id} 抽查縮圖包...", progress_pct=15)
+                target_dir = self.sync_client.download_review_bundle(batch_id, cache_root)
+            self.set_live_status("run", f"正在讀取批次 {batch_id} 資料庫...", progress_pct=90)
+            self._load_review_directory(target_dir, batch_id)
+            self.set_live_status("done", f"已開啟進階抽查：{batch_id}（共 {len(self.review_records)} 筆）", progress_pct=100)
+            self.root.after(0, self._show_spot_check_window)
 
-        self._run_in_background("下載預覽包", task)
+        self._run_in_background("開啟進階抽查", task)
 
     def _load_review_directory(self, review_dir: Path, batch_id: str) -> None:
         """Load batch catalog into memory (also exercised by GUI smoke test)."""

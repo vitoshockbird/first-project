@@ -35,8 +35,12 @@ from colab.stages.geocoder import (
 from colab.stages.vlm_enrichment import (
     classify_screenshot_category,
     clean_vlm_text,
+    infer_item_bike_paint_color,
     is_meaningful_place_hint,
+    isolate_private_home_no_gps_activities,
     normalize_memory_phrase,
+    propagate_two_wheeler_riding_sessions,
+    suppress_outing_laugh_cry_false_positives,
 )
 from shared.constants import (
     FILE_DONE_FLAG,
@@ -132,7 +136,7 @@ _ADULT_NAME_HINTS = (
     "阿公", "阿嬤", "爺", "奶", "外公", "外婆", "叔", "姨", "舅", "姑",
 )
 _INDOOR_MALL_TOKENS = ("裕隆城", "百貨", "高島屋", "商城", "購物中心", "巨城", "101")
-_MINOR_STALE_GEO_WORDS = ("故事館", "後樂園", "節孝坊", "銅牛")
+_MINOR_STALE_GEO_WORDS = ("故事館", "後樂園", "節孝坊", "銅牛", "水族廣場", "Red Apple", "Red_Apple", "（原", "(原")
 
 
 def _select_group_event_theme(members: list[MediaItem], child_term: str) -> str:
@@ -743,6 +747,80 @@ def _refresh_stale_event_places(
                     m.place_name = upgraded
 
 
+def _repair_cached_event_group_splits(items: list[MediaItem], rules: OrganizerRules) -> None:
+    """Split legacy cross-hour no-GPS event merges (>=2.5h gap) and bridge indoor GPS-dropout shots
+    to adjacent same-venue GPS shots within <=35 minutes (e.g. 11:53 拉繩索 -> 12:02 台灣科學教育館).
+    """
+    no_gps_gap = min(rules.gap_hours_new_trip * 3600.0, 2.5 * 3600.0)
+    by_gid: dict[str, list[MediaItem]] = defaultdict(list)
+    for it in items:
+        if it.is_kept_media and it.event_group_id and not it.is_home and not it.is_screenshot:
+            by_gid[it.event_group_id].append(it)
+
+    split_counter = 0
+    for gid, members in list(by_gid.items()):
+        ordered = sorted(members, key=lambda x: (x.taken_at or "9999", x.relative_path))
+        if len(ordered) < 2:
+            continue
+        sub_idx = 0
+        prev_dt: datetime | None = None
+        prev_has_gps = False
+        for m in ordered:
+            dt = _parse_dt(m.taken_at)
+            has_gps = m.lat is not None and m.lon is not None
+            if prev_dt is not None and dt is not None:
+                if (not has_gps or not prev_has_gps) and (dt - prev_dt).total_seconds() >= no_gps_gap:
+                    sub_idx += 1
+                    split_counter += 1
+            if sub_idx > 0:
+                m.event_group_id = f"{gid}_S{sub_idx}"
+                if not has_gps:
+                    m.geo_place_name = ""
+                    m.place_name = ""
+            prev_dt = dt
+            prev_has_gps = has_gps
+
+    # Bridge no-GPS outing items (including newly un-flagged laugh shots or indoor museum shots) to adjacent <=35m GPS group
+    gps_anchors = [
+        (it, _parse_dt(it.taken_at))
+        for it in items
+        if it.is_kept_media
+        and not it.is_home
+        and not it.is_screenshot
+        and not it.is_family_issue
+        and it.event_group_id
+        and it.geo_place_name
+        and it.lat is not None
+        and _parse_dt(it.taken_at) is not None
+    ]
+    for it in items:
+        if (
+            not it.is_kept_media
+            or it.is_home
+            or it.is_screenshot
+            or it.is_family_issue
+            or it.vehicle_name
+            or it.lat is not None
+        ):
+            continue
+        dt = _parse_dt(it.taken_at)
+        if dt is None:
+            continue
+        best_anc: MediaItem | None = None
+        best_gap = float("inf")
+        for anc, a_dt in gps_anchors:
+            assert a_dt is not None
+            gap = abs((dt - a_dt).total_seconds())
+            if gap <= 35 * 60.0 and gap < best_gap:
+                best_gap = gap
+                best_anc = anc
+        if best_anc is not None:
+            it.event_group_id = best_anc.event_group_id
+            it.geo_place_name = best_anc.geo_place_name
+            it.place_name = best_anc.place_name
+            it.is_other_home = False
+
+
 def reapply_roster_and_rebuild_plan(
     items: list[MediaItem],
     working_dir: Path,
@@ -771,9 +849,56 @@ def reapply_roster_and_rebuild_plan(
             bname, is_own = v_map[it.vehicle_cluster_id]
             if is_own and bname.strip():
                 it.vehicle_name = bname.strip()
+                if it.vehicle_tier == 0:
+                    it.vehicle_tier = 2
             elif not is_own:
                 it.vehicle_name = ""
 
+    # Apply domain consistency & error-correction guards retroactively on cached items
+    suppress_outing_laugh_cry_false_positives(items, child_term=rules.child_term)
+    isolate_private_home_no_gps_activities(items, rules=rules)
+
+    # Ensure unnamed hero motorcycle clusters get paint-unified or fallback own-bike names, then propagate riding sessions
+    by_vcid: dict[str, list[MediaItem]] = defaultdict(list)
+    for it in items:
+        if it.vehicle_cluster_id and not it.is_exact_dup and not it.is_near_dup:
+            by_vcid[it.vehicle_cluster_id].append(it)
+    color_to_named: dict[str, str] = {}
+    vcid_color: dict[str, str] = {}
+    for vcid, members in sorted(by_vcid.items()):
+        if vcid in v_map and not v_map[vcid][1]:
+            continue
+        ranked = sorted(members, key=lambda m: -m.yolo_vehicle_area_ratio)
+        cols = [infer_item_bike_paint_color(m, working_dir) for m in ranked[:3]]
+        cols = [c for c in cols if c != "other"]
+        col = cols[0] if cols else "other"
+        vcid_color[vcid] = col
+        existing_name = next((m.vehicle_name for m in members if m.vehicle_name), "")
+        if existing_name and col != "other" and not existing_name.startswith("自家"):
+            color_to_named.setdefault(col, existing_name)
+
+    for vcid, members in sorted(by_vcid.items()):
+        if vcid in v_map and not v_map[vcid][1]:
+            continue
+        existing_name = next((m.vehicle_name for m in members if m.vehicle_name), "")
+        col = vcid_color.get(vcid, "other")
+        if (not existing_name or existing_name.startswith("自家")) and col in color_to_named:
+            for m in members:
+                m.vehicle_name = color_to_named[col]
+                if m.vehicle_tier == 0:
+                    m.vehicle_tier = 3
+        elif not existing_name:
+            max_area = max((m.yolo_vehicle_area_ratio for m in members), default=0.0)
+            has_faces = any((m.person_names_json and m.person_names_json != "[]") for m in members)
+            if max_area >= 0.22 and not has_faces and len(members) >= 2:
+                has_sport = any("跑車" in (m.subject_tag or "") for m in members)
+                fb = "自家紅跑車" if (col == "red" and has_sport) else ("自家紅檔車" if col == "red" else ("自家白街車" if col == "white" else "自家愛車"))
+                for m in members:
+                    m.vehicle_name = fb
+                    m.vehicle_tier = 3
+
+    propagate_two_wheeler_riding_sessions(items, working_dir, rules=rules)
+    _repair_cached_event_group_splits(items, rules=rules)
     _refresh_stale_event_places(items, geocoder=geocoder)
 
     return run_build_preview_plan_stage(

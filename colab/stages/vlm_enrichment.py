@@ -8,8 +8,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from datetime import datetime
+import hashlib
 import inspect
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any, Callable
@@ -21,6 +23,7 @@ from colab.stages.geocoder import (
     normalize_landmark_title,
 )
 from shared.constants import (
+    DIR_THUMBS_VEHICLES,
     FILE_VEHICLE_DISCOVERY,
     SCREENSHOT_CAT_BILLING,
     SCREENSHOT_CAT_CHAT,
@@ -46,7 +49,13 @@ _DISTRESS_EVIDENCE_WORDS = (
 )
 _CALM_REJECTION_WORDS = (
     "沒有明顯", "無明顯", "沒看到", "看不清", "並未", "並非", "沒有受傷", "沒有哭",
-    "沒有大哭", "正常玩耍", "微笑", "開心", "笑著", "平靜", "睡覺", "午睡", "發呆",
+    "沒有大哭", "沒有眼淚", "無眼淚", "無淚水", "正常玩耍", "微笑", "開心", "笑著",
+    "大笑", "笑到", "瞇眼", "眯眼", "張嘴笑", "興奮", "平靜", "睡覺", "午睡", "發呆",
+)
+_PRIVATE_HOME_ONLY_SUBJECT_WORDS = ("洗澡", "泡澡", "浴盆", "浴缸", "浴室", "刷牙", "穿睡衣")
+_BIKE_SESSION_SUBJECT_CUES = (
+    "機車", "摩托車", "重機", "檔車", "跑車", "騎車", "騎行",
+    "夜晚街道", "夜間停車場", "牌照", "手把", "附包", "標籤",
 )
 _CALM_SUBJECT_HINTS = ("玩耍", "玩玩具", "雕像前", "滑梯", "喝飲料", "睡覺", "微笑", "整理玩具", "看書")
 _GENERIC_PLACE_HINTS = {"購物中心", "商場", "賣場", "室內", "戶外", "室外", "街道", "馬路", "房間", "家裡", "家中"}
@@ -552,11 +561,11 @@ class QwenVLBackend(VLMBackend):
             '"is_useless_junk": true或false（口袋誤觸全黑、純地板/鞋子誤觸、嚴重失焦廢片、或一次性車位號碼牌為true，正常照片一律false）, '
             '"has_food_or_dining": true或false（只有清楚看到真實食物、飲料、餐具、菜單或正在進食才為true；木頭展示櫃、玩具桌一律false）, '
             '"place_hint": "若畫面有明確中文品牌或機構招牌（如木育森林、東京威力、誠品書店）請填招牌名，否則填\\"\\"", '
-            f'"subject_tag": "2到8字精簡主體動作或截圖摘要，小朋友稱『{c}』，例如{c}騎木馬、{c}吹蠟燭、爸爸抱{c}、看大型畫作、蝦皮訂單明細", '
+            f'"subject_tag": "2到8字精簡主體動作或截圖摘要，小朋友稱『{c}』，例如{c}騎木馬、{c}吹蠟燭、{c}開心大笑、爸爸抱{c}、看大型畫作、蝦皮訂單明細", '
             '"event_theme": "2到4字活動主題如親子出遊、慶生派對、除夕圍爐、公園玩耍、博物館參觀；不確定填\\"\\"", '
             '"keywords": ["3個繁體中文具體關鍵詞"], '
             '"indoor_like": true或false, '
-            '"is_family_issue": true或false（只有清楚看到『小孩大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突』才為true，睡覺休息一律false）, '
+            '"is_family_issue": true或false（極重要：幼童開懷大笑常會『笑到眼睛瞇起來、張大嘴、握拳興奮』，若無清楚看到臉頰滑落真實淚水或流血外傷，一律視為開心大笑填false！只有真的看到眼淚滑落大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突才為true）, '
             '"family_issue_reason": "若is_family_issue為true只能從 小孩大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突 四選一，否則填\\"\\"", '
             '"confidence": 0.0到1.0}'
         )
@@ -666,10 +675,11 @@ class QwenVLBackend(VLMBackend):
     def verify_family_issue(self, image_path: Path, suspected_reason: str, subject_tag: str) -> dict[str, Any]:
         prompt = (
             f"你是一位極度嚴格的家庭相簿複核員。初審懷疑這張照片屬於「{suspected_reason}」（初審場景：{subject_tag or '一般畫面'}）。\n"
-            "請先客觀觀察照片裡人物的表情、距離、身體狀態與周圍物品，寫出具體可見證據（evidence），再嚴格判斷是否『真的』發生嚴重家庭問題：\n"
-            "- 若人物其實在正常玩耍、微笑、站立看雕像/拍照、喝水吃東西、坐推車、睡覺、或人物太遠臉部看不清表情 -> confirmed 必須為 false！\n"
-            "- 只有『近距離且非常清楚看到』小孩張嘴大哭流淚、明顯外傷流血/紅腫包紮、物品摔碎散落、或大人激烈爭吵推擠 -> confirmed 才可為 true！\n"
-            '嚴格只輸出 JSON：{"evidence": "簡短客觀描述實際看到的人物表情與畫面", '
+            "請先客觀觀察照片裡人物的表情、臉頰是否有真實水滴眼淚、距離與周圍環境（如博物館/手扶梯/公園），寫出具體可見證據（evidence）：\n"
+            "- 【最重要防誤判】幼童在博物館、遊樂場、手扶梯玩耍時，『開懷大笑／笑到瞇眼張大嘴／興奮握拳』外觀極像大哭！只要臉頰沒有清楚滑落的真實眼淚水滴，一律判定為開心大笑 -> confirmed 必須為 false！\n"
+            "- 若人物在正常玩耍、微笑、大笑瞇眼、看展覽、喝水吃東西、坐推車、睡覺、或人物太遠看不清眼淚 -> confirmed 必須為 false！\n"
+            "- 只有『近距離且非常清楚看到臉頰滑落真實眼淚/鼻涕悲傷哭泣』、明顯外傷流血/紅腫包紮、物品摔碎散落、或大人激烈爭吵推擠 -> confirmed 才可為 true！\n"
+            '嚴格只輸出 JSON：{"evidence": "簡短客觀描述實際看到的人物表情與是否有真實眼淚", '
             '"confirmed": true或false, '
             '"reason": "若confirmed為true只能從 小孩大哭 / 明顯受傷 / 物品摔碎 / 激烈衝突 四選一，否則填\\"\\"", '
             '"issue_confidence": 0.0到1.0}'
@@ -699,15 +709,254 @@ class QwenVLBackend(VLMBackend):
     def identify_vehicle_cluster(self, image_paths: list[Path], known_garage: list[str]) -> str:
         garage_hint = "、".join(known_garage)
         prompt = (
-            f"這幾張是同一時間段拍攝的二輪機車（速克達或檔車）照片。常見車款參考包含：{garage_hint}。\n"
-            "嚴格規則：\n"
-            "1. 只處理『二輪機車（速克達、白牌/黃牌/紅牌檔車）』！若畫面主體是四輪汽車、貨車、腳踏車、路邊一整排陌生機車或車展展示車，請一律回覆「非自家車」。\n"
-            "2. 若這是車主個人拍攝的二輪愛車，請辨識最準確的簡短車款型號（例如 CBR500R、SYM DRG、MMBCU、勁戰、Street Triple 675、MT-07、Vespa 等；若改裝看不出確切型號可填如『黃牌街車』或『運動速克達』）。\n"
-            '嚴格只輸出 JSON：{"vehicle_name": "二輪車款名稱或非自家車"}'
+            f"這幾張照片已經過系統確認為車主連續拍攝的同一台自家二輪機車（或夜騎視角）。車主歷代車庫名單包含：{garage_hint}。\n"
+            "辨識提示：\n"
+            "- 紅色全整流罩仿賽跑車（車側有 Apache / RR 310 字樣、金色前叉或直立式長方形數位儀表）-> 請填「TVS RR310」（若為 Honda 雙眼紅白/紅黑跑車填「CBR500R」）。\n"
+            "- 白色街車（Triumph 油箱字樣、雙眼頭燈、座墊下雙出排氣管）-> 請填「Street Triple 675」。\n"
+            "- 其他車款請優先從車庫名單比對，或辨識具體型號（如 SYM DRG、MMBCU、MT-07、CB300R、Gixxer SF250、SFV650、Leoncino 250）；若夜間太暗看不出確切型號，請依外觀填「自家紅跑車」或「自家白街車」等，不要輕易填非自家車。\n"
+            "- 只有當畫面主體真的是『四輪汽車/貨車』或『路邊一整排5台以上陌生買菜速克達』時，才回覆「非自家車」。\n"
+            '嚴格只輸出 JSON：{"vehicle_name": "二輪車款名稱"}'
         )
         raw = self._generate(image_paths, prompt, max_new_tokens=64)
         parsed = self._extract_json(raw)
-        return clean_vlm_text(parsed.get("vehicle_name", "非自家車"), max_len=40)
+        return clean_vlm_text(parsed.get("vehicle_name", ""), max_len=40)
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 6371.0 * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def suppress_outing_laugh_cry_false_positives(items: list[MediaItem], child_term: str = "小孩") -> None:
+    """Reject isolated single-frame `vlm:小孩大哭` false positives caused by toddlers laughing hard
+    (squinted eyes + open mouth) during an otherwise calm/happy museum/park/playground outing.
+    """
+    dated = [(it, _parse_iso_dt(it.taken_at)) for it in items if not it.is_exact_dup and not it.is_near_dup]
+    for it, dt in dated:
+        if not it.is_family_issue or it.family_issue_reason != "vlm:小孩大哭" or dt is None:
+            continue
+        if it.vlm_confidence > 0.94:
+            continue
+        calm_neighbors = 0
+        other_issues_nearby = 0
+        for other, o_dt in dated:
+            if other.relative_path == it.relative_path or o_dt is None:
+                continue
+            if abs((dt - o_dt).total_seconds()) > 1200.0:
+                continue
+            if other.is_family_issue:
+                other_issues_nearby += 1
+            elif other.is_kept_media and not other.is_screenshot:
+                calm_neighbors += 1
+        if other_issues_nearby == 0 and calm_neighbors >= 2:
+            it.is_family_issue = False
+            it.family_issue_reason = ""
+            it.is_kept_media = True
+            if "哭" in (it.subject_tag or ""):
+                it.subject_tag = f"{child_term}開心大笑"
+                it.scene_tag = it.subject_tag
+
+
+def isolate_private_home_no_gps_activities(items: list[MediaItem], rules: OrganizerRules) -> None:
+    """Prevent no-GPS private home activities (e.g. evening kid bath `小孩洗澡`) from being absorbed
+    into an earlier museum/park outing on the same day, unless the family is on an out-of-town trip (>20km).
+    """
+    gps_items = [
+        (it, _parse_iso_dt(it.taken_at))
+        for it in items
+        if it.lat is not None and it.lon is not None and not it.is_exact_dup
+    ]
+    for it in items:
+        if it.is_screenshot or it.is_home or it.lat is not None:
+            continue
+        combined = f"{it.subject_tag or ''} {it.place_hint or ''}"
+        if not any(w in combined for w in _PRIVATE_HOME_ONLY_SUBJECT_WORDS):
+            continue
+        if any(hotel_w in combined for hotel_w in ("飯店", "酒店", "溫泉", "民宿", "泳池")):
+            continue
+
+        dt = _parse_iso_dt(it.taken_at)
+        out_of_town = False
+        if dt is not None and rules.home_places:
+            for g_it, g_dt in gps_items:
+                if g_dt is None or abs((dt - g_dt).total_seconds()) > 3.5 * 3600.0:
+                    continue
+                min_home_km = min(
+                    _haversine_km(g_it.lat, g_it.lon, hp.lat, hp.lon)  # type: ignore[arg-type]
+                    for hp in rules.home_places
+                )
+                if min_home_km > 20.0:
+                    out_of_town = True
+                    break
+
+        if not out_of_town:
+            it.is_home = True
+            it.is_other_home = False
+            it.is_custom_place = False
+            it.place_name = "住家"
+            it.geo_place_name = ""
+            it.event_group_id = ""
+
+
+def infer_item_bike_paint_color(item: MediaItem, working_dir: Path) -> str:
+    """Return dominant motorcycle fairing paint color ('red', 'white', 'blue', 'yellow', or 'other')."""
+    from PIL import Image
+
+    stem = hashlib.sha1(item.relative_path.encode("utf-8")).hexdigest()[:14]
+    vthumb = working_dir / DIR_THUMBS_VEHICLES / f"{stem}.jpg"
+    if vthumb.exists():
+        try:
+            with Image.open(vthumb) as im:
+                rgb = im.convert("RGB").resize((40, 40))
+                w, h = rgb.size
+                crop = rgb.crop((int(w * 0.18), int(h * 0.18), int(w * 0.82), int(h * 0.82)))
+                px = list(crop.get_flattened_data()) if hasattr(crop, "get_flattened_data") else list(crop.getdata())
+                total_px = max(1, len(px))
+                red_c = sum(1 for r, g, b in px if r > 120 and r > g * 1.42 and r > b * 1.42)
+                white_c = sum(
+                    1 for r, g, b in px if r > 165 and g > 165 and b > 165 and (max(r, g, b) - min(r, g, b)) < 34
+                )
+                blue_c = sum(1 for r, g, b in px if b > 125 and b > r * 1.35 and b > g * 1.18)
+                yellow_c = sum(1 for r, g, b in px if r > 155 and g > 135 and b < 90)
+                if red_c / total_px >= 0.035 and red_c >= white_c * 0.7:
+                    return "red"
+                if white_c / total_px >= 0.08:
+                    return "white"
+                if blue_c / total_px >= 0.06:
+                    return "blue"
+                if yellow_c / total_px >= 0.06:
+                    return "yellow"
+        except Exception:
+            pass
+    subj = item.subject_tag or ""
+    if "紅" in subj:
+        return "red"
+    if "白" in subj:
+        return "white"
+    return "other"
+
+
+def _item_has_family_faces(item: MediaItem) -> bool:
+    if item.person_names_json and item.person_names_json != "[]":
+        return True
+    if item.face_cluster_ids_json and item.face_cluster_ids_json != "[]":
+        return True
+    return False
+
+
+def propagate_two_wheeler_riding_sessions(
+    items: list[MediaItem],
+    working_dir: Path,
+    rules: OrganizerRules | None = None,
+) -> None:
+    """Unify same-paint bike clusters across day/night rides, rescue VLM '紅色跑車' sportbike misnomers,
+    and propagate confirmed `vehicle_name` across continuous solo motorcycle riding/shoot sessions (<=45 min).
+    """
+    del rules
+    # 1. Strip incidental low-area street-food/kid-outing background scooters out of vehicle clusters
+    by_event: dict[str, list[MediaItem]] = defaultdict(list)
+    for it in items:
+        if it.event_group_id and not it.is_exact_dup:
+            by_event[it.event_group_id].append(it)
+
+    for it in items:
+        if it.vehicle_tier in (0, 3) and it.yolo_vehicle_area_ratio < 0.18:
+            subj = it.subject_tag or ""
+            is_bike_subj = any(k in subj for k in _BIKE_SESSION_SUBJECT_CUES)
+            ev_peers = by_event.get(it.event_group_id, [])
+            kid_outing = sum(1 for p in ev_peers if _item_has_family_faces(p) or "小孩" in (p.subject_tag or "")) >= 2
+            if not is_bike_subj and kid_outing:
+                it.vehicle_name = ""
+                it.vehicle_tier = 0
+                it.vehicle_cluster_id = ""
+                it.vehicle_tier3_candidate = False
+
+    # 2. Index confirmed bike names & dominant paint colors
+    confirmed_anchors: list[tuple[datetime, str, str]] = []
+    for it in items:
+        if it.vehicle_name and not it.is_exact_dup and not it.is_near_dup:
+            dt = _parse_iso_dt(it.taken_at)
+            if dt is not None:
+                col = infer_item_bike_paint_color(it, working_dir)
+                confirmed_anchors.append((dt, it.vehicle_name, col))
+
+    # 3. Rescue full-fairing sportbike shots where VLM wrote '紅色跑車' / '白色跑車' (excluding 4-wheel YOLO 'car'!)
+    for it in items:
+        if (
+            it.is_exact_dup
+            or it.is_near_dup
+            or it.is_screenshot
+            or it.is_family_issue
+            or it.vehicle_name
+            or it.yolo_vehicle_label == "car"
+            or _item_has_family_faces(it)
+        ):
+            continue
+        subj = it.subject_tag or ""
+        dt = _parse_iso_dt(it.taken_at)
+        if dt is None:
+            continue
+        wanted_col = "red" if "紅色跑車" in subj else ("white" if "白色跑車" in subj else "")
+        if not wanted_col:
+            continue
+        best_bike = ""
+        best_gap = float("inf")
+        for a_dt, bname, a_col in confirmed_anchors:
+            gap = abs((dt - a_dt).total_seconds())
+            if gap <= 21 * 86400.0 and (a_col == wanted_col or a_col == "other") and gap < best_gap:
+                best_gap = gap
+                best_bike = bname
+        if best_bike:
+            it.vehicle_name = best_bike
+            it.vehicle_tier = 2
+            confirmed_anchors.append((dt, best_bike, wanted_col))
+
+    # 4. Chained forward + backward propagation across continuous solo motorcycle riding/detail sessions (<=45 min)
+    solo_candidates = sorted(
+        [
+            it
+            for it in items
+            if not it.is_exact_dup
+            and not it.is_near_dup
+            and not it.is_screenshot
+            and not it.is_family_issue
+            and not it.is_home
+            and it.yolo_vehicle_label != "car"
+            and not _item_has_family_faces(it)
+            and _parse_iso_dt(it.taken_at) is not None
+        ],
+        key=lambda x: (x.taken_at or "9999", x.relative_path),
+    )
+
+    changed = True
+    while changed:
+        changed = False
+        for i, cand in enumerate(solo_candidates):
+            if cand.vehicle_name:
+                continue
+            subj = cand.subject_tag or ""
+            is_moto_related = cand.yolo_has_vehicle or any(k in subj for k in _BIKE_SESSION_SUBJECT_CUES)
+            if not is_moto_related or "汽車" in subj:
+                continue
+            c_dt = _parse_iso_dt(cand.taken_at)
+            assert c_dt is not None
+            nearest_bike = ""
+            nearest_gap = float("inf")
+            for j, other in enumerate(solo_candidates):
+                if i == j or not other.vehicle_name:
+                    continue
+                o_dt = _parse_iso_dt(other.taken_at)
+                assert o_dt is not None
+                gap = abs((c_dt - o_dt).total_seconds())
+                if gap <= 90 * 60.0 and gap < nearest_gap:
+                    nearest_gap = gap
+                    nearest_bike = other.vehicle_name
+            if nearest_bike:
+                cand.vehicle_name = nearest_bike
+                cand.vehicle_tier = 2
+                changed = True
 
 
 def _pick_image_for_vlm(item: MediaItem, photos_root: Path, working_dir: Path) -> tuple[Path | None, bool]:
@@ -950,8 +1199,10 @@ def run_vlm_enrichment_stage(
     if total > 0 and last_flushed_idx < total and on_progress:
         on_progress(total, total, ordered_targets[-1].relative_path)
 
-    # 1.5 Bidirectional temporal consistency pass
+    # 1.5 Bidirectional temporal consistency, happy-outing laugh guard & no-GPS private home bath isolation
     apply_temporal_consistency(items, child_term=rules.child_term)
+    suppress_outing_laugh_cry_false_positives(items, child_term=rules.child_term)
+    isolate_private_home_no_gps_activities(items, rules=rules)
 
     # 2. Fast VLM Sign Fusion & 3-image group landmark consensus
     _GENERIC_SUBZONE_HINTS = {
@@ -1041,7 +1292,7 @@ def run_vlm_enrichment_stage(
                     m.place_name = inferred
         release_memory()
 
-    # 3. Tier-3 Two-Wheeler Group Voting & Vehicle Discovery update
+    # 3. Tier-3 Two-Wheeler Group Voting, Cross-Cluster Paint Unification & Riding-Session Propagation
     clusters: dict[str, list[MediaItem]] = defaultdict(list)
     for item in items:
         if item.vehicle_tier3_candidate and item.vehicle_cluster_id and item.vehicle_tier == 0:
@@ -1049,16 +1300,31 @@ def run_vlm_enrichment_stage(
 
     known_garage = [v.name for v in rules.bike_garage]
     resolved_cluster_names: dict[str, str] = {}
+    cluster_colors: dict[str, str] = {}
+
     for cid, members in sorted(clusters.items()):
+        # Prefer hero bike framing (>=18% area, no family faces) so background scooters don't confuse VLM
+        hero_members = [m for m in members if m.yolo_vehicle_area_ratio >= 0.18 and not _item_has_family_faces(m)]
+        pool = hero_members if hero_members else members
         ranked = sorted(
-            members,
+            pool,
             key=lambda m: (-(m.yolo_vehicle_area_ratio * 100.0 + m.cull_score), m.relative_path),
         )
-        rep_paths = []
+        # Determine dominant paint color of this cluster from its top hero crop(s)
+        c_votes = [infer_item_bike_paint_color(m, working_dir) for m in ranked[:3]]
+        c_votes = [c for c in c_votes if c != "other"]
+        cluster_colors[cid] = c_votes[0] if c_votes else "other"
+
+        rep_paths: list[Path] = []
         for m in ranked[:3]:
-            p, _ = _pick_image_for_vlm(m, photos_root, working_dir)
-            if p is not None:
-                rep_paths.append(p)
+            stem = hashlib.sha1(m.relative_path.encode("utf-8")).hexdigest()[:14]
+            vcrop = working_dir / DIR_THUMBS_VEHICLES / f"{stem}.jpg"
+            if is_gpu_qwen and vcrop.exists() and m.yolo_vehicle_area_ratio >= 0.18:
+                rep_paths.append(vcrop)
+            else:
+                p, _ = _pick_image_for_vlm(m, photos_root, working_dir)
+                if p is not None:
+                    rep_paths.append(p)
         if not rep_paths:
             continue
         identified = clean_vlm_text(vlm_backend.identify_vehicle_cluster(rep_paths, known_garage), max_len=40)
@@ -1069,6 +1335,44 @@ def run_vlm_enrichment_stage(
                 m.vehicle_tier = 3
         release_memory()
 
+    # 3b. Cross-Cluster Same-Paint / Night-Ride Unification & Hero-Bike Fallback
+    # If a daytime cluster resolved to e.g. 'TVS RR310' (red) and a dark night-ride cluster within <=21 days
+    # shares the same chromatic paint ('red') or remained generic/unnamed, unify them to the same garage model!
+    specific_by_color: dict[str, str] = {}
+    for cid, bname in resolved_cluster_names.items():
+        col = cluster_colors.get(cid, "other")
+        if col != "other" and not bname.startswith("自家"):
+            specific_by_color.setdefault(col, bname)
+
+    for cid, members in sorted(clusters.items()):
+        col = cluster_colors.get(cid, "other")
+        cur_name = resolved_cluster_names.get(cid, "")
+        if (not cur_name or cur_name.startswith("自家")) and col in specific_by_color:
+            unified = specific_by_color[col]
+            resolved_cluster_names[cid] = unified
+            for m in members:
+                m.vehicle_name = unified
+                m.vehicle_tier = 3
+        elif not cur_name:
+            # Genuine hero-framed solo motorcycle series (>=22% frame area, zero family faces): never discard!
+            max_area = max((m.yolo_vehicle_area_ratio for m in members), default=0.0)
+            has_faces = any(_item_has_family_faces(m) for m in members)
+            if max_area >= 0.22 and not has_faces and len(members) >= 2:
+                has_sport_cue = any("跑車" in (m.subject_tag or "") for m in members)
+                if col == "red":
+                    fb_name = "自家紅跑車" if has_sport_cue else "自家紅檔車"
+                elif col == "white":
+                    fb_name = "自家白街車"
+                else:
+                    fb_name = "自家愛車"
+                resolved_cluster_names[cid] = fb_name
+                for m in members:
+                    m.vehicle_name = fb_name
+                    m.vehicle_tier = 3
+
+    # 3c. Rescue '紅色跑車' sportbike misnomers & propagate across continuous solo riding sessions (<=45 min)
+    propagate_two_wheeler_riding_sessions(items, working_dir, rules=rules)
+
     # Sync inferred bike model names back into vehicle_discovery.json for the Local UI roster
     vdisc_path = working_dir / FILE_VEHICLE_DISCOVERY
     if resolved_cluster_names and vdisc_path.exists():
@@ -1077,7 +1381,7 @@ def run_vlm_enrichment_stage(
             if isinstance(vdisc_list, list):
                 for entry in vdisc_list:
                     if isinstance(entry, dict) and entry.get("cluster_id") in resolved_cluster_names:
-                        if not entry.get("inferred_name"):
+                        if not entry.get("inferred_name") or str(entry.get("inferred_name")).startswith("自家"):
                             entry["inferred_name"] = resolved_cluster_names[entry["cluster_id"]]
                 write_json_atomic(vdisc_path, vdisc_list)
         except Exception:

@@ -627,6 +627,114 @@ class TestV31DualTrackAndRoster(unittest.TestCase):
                         self.assertGreater(len(cbr_items), 0)
                         self.assertTrue(cbr_items[0].suggested_folder.startswith("03_歷代愛車紀錄/"))
 
+    def test_v33_test_new7_all_seven_real_feedback_fixes(self) -> None:
+        """Regression test covering all 7 user feedback items from TEST_NEW7 + rclone 1s telemetry parsing."""
+        from colab.stages.geocoder import _format_photon_response, normalize_landmark_title
+        from local.app import PhotoOrganizerWorkbench
+        from shared.rules_config import GeoPlace
+
+        # 1. Mall beats indoor aquarium atrium ('大葉高島屋' > '中央水族廣場'), School beats cafe ('天母國小' > 'Red Apple'),
+        #    and historical trailing parentheses ('國家攝影文化中心（原大阪商船株式會社') are stripped cleanly.
+        takashimaya_photon = {
+            "features": [
+                {"geometry": {"coordinates": [121.5320, 25.1118]}, "properties": {"osm_key": "tourism", "osm_value": "aquarium", "name": "中央水族廣場", "district": "士林區", "city": "臺北市"}},
+                {"geometry": {"coordinates": [121.5319, 25.1119]}, "properties": {"osm_key": "shop", "osm_value": "department_store", "name": "大葉高島屋", "district": "士林區", "city": "臺北市"}},
+            ]
+        }
+        self.assertEqual(_format_photon_response(takashimaya_photon, 25.111881, 121.532039)[0], "士林大葉高島屋")
+
+        school_photon = {
+            "features": [
+                {"geometry": {"coordinates": [121.5290, 25.1200]}, "properties": {"osm_key": "amenity", "osm_value": "restaurant", "name": "Red Apple", "district": "士林區", "city": "臺北市"}},
+                {"geometry": {"coordinates": [121.5293, 25.1204]}, "properties": {"osm_key": "amenity", "osm_value": "school", "name": "臺北市立天母國民小學", "district": "士林區", "city": "臺北市"}},
+            ]
+        }
+        self.assertEqual(_format_photon_response(school_photon, 25.120147, 121.529125)[0], "台北天母國小")
+        self.assertEqual(normalize_landmark_title("國家攝影文化中心（原大阪商船株式會社"), "國家攝影文化中心")
+
+        # 2. Live rclone 1s telemetry parsing
+        pct, msg = PhotoOrganizerWorkbench._parse_rclone_oneline_stats(
+            "Transferred:   	    1.250 GiB / 2.100 GiB, 60%, 35.4 MiB/s, ETA 24s (xfr#88/151)"
+        )
+        self.assertEqual(pct, 60.0)
+        self.assertIn("已完成 88/151 檔", msg)
+        self.assertIn("剩餘 24s", msg)
+
+        # 3. End-to-end retroactive re-plan verification for:
+        #    - No-GPS evening bath isolated back to Home (`02_家人日常集錦/菲/2024/20240825_住家_菲洗澡_01.jpg`)
+        #    - Midnight ride (`00:03`) split from next-morning no-GPS indoor `拉繩索` (`11:53`), which bridges to `12:02` `台灣科學教育館`
+        #    - Toddler big-laugh (`vlm:小孩大哭`, conf=0.90) inside museum outing converted to `騰開心大笑`
+        #    - Red sportbike (`TVS RR310` day + night + `紅色跑車` + `機車新領牌照登記`) & White bike (`Street Triple 675` night series)
+        with tempfile.TemporaryDirectory() as tmp:
+            wdir = Path(tmp)
+            rules = OrganizerRules(
+                home_places=[GeoPlace(name="住家_1", lat=25.1140, lon=121.5282, radius_meters=250.0)],
+                people_roster=[
+                    PersonProfile(name="菲", cluster_ids=["FACE_003"], include_in_highlights=True),
+                    PersonProfile(name="騰", cluster_ids=["FACE_004"], include_in_highlights=True),
+                ],
+            )
+            items = [
+                # Afternoon museum + evening no-GPS home bath (4.7h later)
+                MediaItem(relative_path="ncpi1.mp4", orig_name="ncpi1.mp4", media_type="video", taken_at="2024-08-25T14:41:37", lat=25.0470, lon=121.5143, event_group_id="E_NCPI", geo_place_name="國家攝影文化中心（原大阪商船株式會社", place_name="國家攝影文化中心（原大阪商船株式會社", subject_tag="小孩坐推車", face_cluster_ids_json='["FACE_003"]', is_kept_media=True),
+                MediaItem(relative_path="ncpi2.jpg", orig_name="ncpi2.jpg", taken_at="2024-08-25T14:47:33", lat=25.0464, lon=121.5168, event_group_id="E_NCPI", geo_place_name="國家攝影文化中心（原大阪商船株式會社", place_name="國家攝影文化中心（原大阪商船株式會社", subject_tag="小孩坐推車", face_cluster_ids_json='["FACE_003"]', is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="bath.jpg", orig_name="bath.jpg", taken_at="2024-08-25T19:30:50", lat=None, lon=None, indoor_like=True, event_group_id="E_NCPI", geo_place_name="國家攝影文化中心（原大阪商船株式會社", place_name="國家攝影文化中心（原大阪商船株式會社", subject_tag="小孩洗澡", face_cluster_ids_json='["FACE_003"]', is_kept_media=True, is_best_in_burst=1),
+                # White Street Triple 675 night session (22:48..00:03) + next morning 11:53 no-GPS 科教館 拉繩索 + 12:02 GPS 科教館
+                MediaItem(relative_path="w1.jpg", orig_name="w1.jpg", taken_at="2024-08-31T22:48:26", lat=25.1370, lon=121.5464, event_group_id="E_W", subject_tag="機車標籤", is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="w2.jpg", orig_name="w2.jpg", taken_at="2024-08-31T22:49:08", lat=25.1370, lon=121.5464, event_group_id="E_W", subject_tag="白色機車停路邊", yolo_has_vehicle=True, yolo_vehicle_label="motorcycle", yolo_vehicle_conf=0.93, yolo_vehicle_area_ratio=0.62, vehicle_cluster_id="VEH_CLU_002", is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="w3.jpg", orig_name="w3.jpg", taken_at="2024-09-01T00:03:24", lat=25.1367, lon=121.5428, event_group_id="E_MIX", geo_place_name="台北北投", place_name="台北北投", subject_tag="夜間騎車", is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="rope.jpg", orig_name="rope.jpg", taken_at="2024-09-01T11:53:32", lat=None, lon=None, event_group_id="E_MIX", geo_place_name="台北北投", place_name="台北北投", subject_tag="小孩拉繩索", is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="ntsec.jpg", orig_name="ntsec.jpg", taken_at="2024-09-01T12:02:30", lat=25.0963, lon=121.5166, event_group_id="E_NTSEC", geo_place_name="台灣科學教育館", place_name="台灣科學教育館", subject_tag="小孩與消防員玩偶", is_kept_media=True, is_best_in_burst=1),
+                # Red TVS RR310: VLM '紅色跑車' + cluster shot + DMV registration + night ride series
+                MediaItem(relative_path="r_shop.jpg", orig_name="r_shop.jpg", taken_at="2024-09-01T15:56:11", lat=25.1110, lon=121.5305, subject_tag="紅色跑車停車", is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="r_day.jpg", orig_name="r_day.jpg", taken_at="2024-09-03T16:04:10", lat=25.0049, lon=121.3000, subject_tag="紅色跑車停街頭", yolo_has_vehicle=True, yolo_vehicle_label="motorcycle", yolo_vehicle_conf=0.92, yolo_vehicle_area_ratio=0.43, vehicle_cluster_id="VEH_CLU_001", is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="r_dmv.jpg", orig_name="r_dmv.jpg", taken_at="2024-09-03T16:07:38", lat=25.0050, lon=121.3000, subject_tag="機車新領牌照登記", is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="r_night1.jpg", orig_name="r_night1.jpg", taken_at="2024-09-07T00:06:26", lat=25.1359, lon=121.5423, subject_tag="紅色機車夜間停車場", yolo_has_vehicle=True, yolo_vehicle_label="motorcycle", yolo_vehicle_conf=0.90, yolo_vehicle_area_ratio=0.25, vehicle_cluster_id="VEH_CLU_003", is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="r_night2.jpg", orig_name="r_night2.jpg", taken_at="2024-09-07T00:06:44", lat=25.1359, lon=121.5423, subject_tag="夜間停車場的機車", yolo_has_vehicle=True, yolo_vehicle_label="motorcycle", yolo_vehicle_conf=0.95, yolo_vehicle_area_ratio=0.18, is_kept_media=True, is_best_in_burst=1),
+                # Museum outing with isolated big-laugh misclassified as vlm:小孩大哭 (conf=0.90)
+                MediaItem(relative_path="m1.jpg", orig_name="m1.jpg", taken_at="2024-09-07T17:02:52", lat=None, lon=None, event_group_id="E_ASTRO", geo_place_name="台北天文科學教育館", place_name="台北天文科學教育館", subject_tag="小孩在扶手梯", is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="laugh.jpg", orig_name="laugh.jpg", taken_at="2024-09-07T17:02:57", lat=None, lon=None, event_group_id="E_ASTRO", geo_place_name="台北天文科學教育館", place_name="台北天文科學教育館", subject_tag="小孩大哭", face_cluster_ids_json='["FACE_004"]', is_family_issue=True, family_issue_reason="vlm:小孩大哭", vlm_confidence=0.90, is_kept_media=True, is_best_in_burst=1),
+                MediaItem(relative_path="m2.jpg", orig_name="m2.jpg", taken_at="2024-09-07T17:12:09", lat=25.0957, lon=121.5177, event_group_id="E_ASTRO", geo_place_name="台北天文科學教育館", place_name="台北天文科學教育館", subject_tag="小孩吃餅乾", is_kept_media=True, is_best_in_burst=1),
+            ]
+            reapply_roster_and_rebuild_plan(
+                items=items,
+                working_dir=wdir,
+                rules=rules,
+                batch_id="b_new7",
+                vehicle_cluster_overrides={
+                    "VEH_CLU_001": ("TVS RR310", True),
+                    "VEH_CLU_002": ("Street Triple 675", True),
+                },
+            )
+            by_rel = {it.relative_path: it for it in items}
+
+            # Bath isolated to Home daily folder of 菲; museum folder cleaned of historical parentheses!
+            self.assertEqual(by_rel["bath.jpg"].partition, PARTITION_LIFE_QUARTER)
+            self.assertEqual(by_rel["bath.jpg"].suggested_folder, "02_家人日常集錦/菲/2024")
+            self.assertIn("住家_菲洗澡", by_rel["bath.jpg"].suggested_filename)
+            self.assertIn("2024-08-25_國家攝影文化中心", by_rel["ncpi1.mp4"].suggested_folder)
+            self.assertNotIn("大阪商船", by_rel["ncpi1.mp4"].suggested_folder)
+
+            # Rope shot bridged to 台灣科學教育館 instead of midnight Beitou ride!
+            self.assertIn("台灣科學教育館", by_rel["rope.jpg"].suggested_folder)
+            self.assertIn("台灣科學教育館_拉繩索", by_rel["rope.jpg"].suggested_filename)
+
+            # White bike session (22:48..00:03) unified into Street Triple 675!
+            for wk in ("w1.jpg", "w2.jpg", "w3.jpg"):
+                self.assertEqual(by_rel[wk].partition, PARTITION_VEHICLE_HISTORY)
+                self.assertEqual(by_rel[wk].suggested_folder, "03_歷代愛車紀錄/2024_Street_Triple_675")
+
+            # Red sportbike day + '紅色跑車' + DMV registration + night series unified into TVS RR310!
+            for rk in ("r_shop.jpg", "r_day.jpg", "r_dmv.jpg", "r_night1.jpg", "r_night2.jpg"):
+                self.assertEqual(by_rel[rk].partition, PARTITION_VEHICLE_HISTORY)
+                self.assertEqual(by_rel[rk].suggested_folder, "03_歷代愛車紀錄/2024_TVS_RR310")
+
+            # Big-laugh false positive suppressed and restored to museum event folder as 騰開心大笑!
+            self.assertFalse(by_rel["laugh.jpg"].is_family_issue)
+            self.assertEqual(by_rel["laugh.jpg"].partition, PARTITION_EVENT_PLACE)
+            self.assertIn("台北天文科學教育館", by_rel["laugh.jpg"].suggested_folder)
+            self.assertIn("騰開心大笑", by_rel["laugh.jpg"].suggested_filename)
+
 
 if __name__ == "__main__":
     unittest.main()

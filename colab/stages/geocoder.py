@@ -82,17 +82,31 @@ _UTILITY_BLACKLIST_WORDS = (
     "捐血",
     "補習班",
     "留學",
+    "美語",
+    "英語",
+    "心算",
+    "公職",
+    "義塾",
     "助聽器",
     "藥局",
     "診所",
     "人壽",
+    "金融控股",
     "合作金庫",
     "銀行",
     "婦女會",
     "投資台灣",
+    "永慶房屋",
+    "信義房屋",
+    "住商不動產",
+    "地檢署",
+    "地政事務所",
+    "蝦皮店到店",
+    "直營門市",
 )
-_GENERIC_TOWER_RE = re.compile(r"(?:商業大樓|聯合大廈|辦公大樓|住商大樓|企業大樓|大樓|大廈|社區|公寓|華廈|新村)$")
+_GENERIC_TOWER_RE = re.compile(r"(?:商業大樓|聯合大廈|辦公大樓|住商大樓|企業大樓|摩天大樓|大樓|大廈|社區|公寓|華廈|新村)$")
 _SUB_BUILDING_SUFFIX_RE = re.compile(r"(?:正館|本館|主館|第一展覽館|第二展覽館|[A-Z]棟)$")
+_TRAILING_PAREN_NOTE_RE = re.compile(r"\s*[(\[（【][^)\]）】]*[)\]）】]?\s*$")
 _CORP_TAIL_RE = re.compile(r"(?:科創)?(?:股份有限公司|有限公司|股份)$")
 _PROMO_PREFIX_RE = re.compile(r"^[A-Za-z0-9!.\-_\s]{2,16}(?=[\u4e00-\u9fff]{2,})")
 _LEADING_PAREN_RE = re.compile(r"^[(\[（【][^)\]）】]{1,8}[)\]）】]")
@@ -112,6 +126,7 @@ _MAJOR_INSTITUTION_WORDS = (
     "主題樂園",
     "兒童新樂園",
     "紀念堂",
+    "國家攝影文化中心",
 )
 _MINOR_SUBFEATURE_WORDS = (
     "故事館",
@@ -126,6 +141,9 @@ _MINOR_SUBFEATURE_WORDS = (
     "水池",
     "教育中心",
     "紀念碑",
+    "水族廣場",
+    "地下街",
+    "休息室",
 )
 _KNOWN_REGION_PREFIXES = (
     "台北",
@@ -148,6 +166,7 @@ _KNOWN_REGION_PREFIXES = (
     "澎湖",
     "金門",
     "台灣",
+    "國家",
     "故宮",
     "陽明山",
     "阿里山",
@@ -226,9 +245,14 @@ def normalize_landmark_title(raw_name: str) -> str:
     if not name:
         return ""
     name = _LEADING_PAREN_RE.sub("", name).strip()
+    paren_stripped = _TRAILING_PAREN_NOTE_RE.sub("", name).strip()
+    if len(paren_stripped) >= 3:
+        name = paren_stripped
     stripped = _PROMO_PREFIX_RE.sub("", name).strip()
     if stripped and len(stripped) >= 2:
         name = stripped
+
+    name = name.replace("國民小學", "國小").replace("國民中學", "國中")
 
     # Unify '臺' -> '台' for concise, consistent search & display (e.g. 臺北市立美術館 -> 台北市立美術館)
     if any(tok in name for tok in ("臺北", "臺灣", "臺中", "臺南", "臺東")):
@@ -318,31 +342,39 @@ def _photon_feature_priority(osm_key: str, osm_val: str, name: str) -> int:
     if k == "building" and v in ("apartments", "residential", "house", "detached", "terrace", "roof", "garage"):
         return 999
 
-    # Demote minor pavilions/monuments inside or beside larger museum campuses
+    # Demote minor pavilions/monuments/indoor-mall-atrium-plazas inside or beside larger venues
     is_minor_sub = any(sub in name for sub in _MINOR_SUBFEATURE_WORDS)
+    is_true_aquarium = any(aq in name.lower() for aq in ("水族館", "海生館", "海洋", "xpark"))
 
-    # Tier 0: Major Museums, Art Museums, National Palace Museum, Zoos, Aquariums, Theme Parks
+    # Tier 0: Major Museums, Art Museums, National Palace Museum, Zoos, Standalone Aquariums, Theme Parks
     if not is_minor_sub and (
-        (k == "tourism" and v in ("museum", "zoo", "theme_park", "aquarium"))
+        (k == "tourism" and v in ("museum", "zoo", "theme_park"))
+        or (k == "tourism" and v == "aquarium" and is_true_aquarium)
         or any(tok in name for tok in _MAJOR_INSTITUTION_WORDS)
     ):
         return 0
 
-    # Tier 1: Major Shopping Malls & Department Stores
-    if (k == "shop" and v in ("mall", "department_store")) or (k == "landuse" and v == "retail") or any(
-        tok in name for tok in ("百貨", "高島屋", "裕隆城", "巨城", "商城", "購物中心", "101")
+    # Tier 1: Major Shopping Malls & Department Stores (e.g. 大葉高島屋, 裕隆城, SOGO, 新光三越)
+    if not is_minor_sub and (
+        (k == "shop" and v in ("mall", "department_store"))
+        or (k == "landuse" and v == "retail")
+        or any(tok in name for tok in ("百貨", "高島屋", "裕隆城", "巨城", "商城", "購物中心", "新光三越", "101"))
     ):
         return 1
 
-    # Tier 2: Parks, Playgrounds, Nature Reserves
+    # Tier 2: Parks, Playgrounds, Nature Reserves, and Public School Campuses/Sports Fields (國小/國中/高中/大學)
     if not is_minor_sub and (
         (k == "leisure" and v in ("park", "playground", "nature_reserve", "water_park"))
-        or any(tok in name for tok in ("公園", "樂園", "廣場"))
+        or (k == "amenity" and v in ("school", "university"))
+        or any(tok in name for tok in ("公園", "樂園", "國小", "國中", "高中", "大學"))
     ):
         return 2
 
-    # Tier 3: Libraries, Universities, Arts Centres (non-sub-center)
-    if not is_minor_sub and k == "amenity" and v in ("university", "library", "arts_centre"):
+    # Tier 3: Libraries, Arts Centres, Cultural Centers (non-sub-center)
+    if not is_minor_sub and (
+        (k == "amenity" and v in ("library", "arts_centre"))
+        or "文化中心" in name
+    ):
         return 3
 
     # Tier 4: General tourist attractions, gardens, historic memorials, minor sub-features
@@ -492,6 +524,7 @@ _PHOTON_POI_BUILDING_TAGS = (
     "&osm_tag=tourism:gallery"
     "&osm_tag=amenity:arts_centre"
     "&osm_tag=amenity:library"
+    "&osm_tag=amenity:school"
     "&osm_tag=amenity:university"
     "&osm_tag=shop:mall"
     "&osm_tag=shop:department_store"
@@ -510,7 +543,7 @@ _PHOTON_POI_BUILDING_TAGS = (
 
 def _default_landmark_lookup(lat: float, lon: float, timeout: float = 8.0, prefer_park: bool = False) -> str:
     """Fast POI+Building Photon lookup (~0.4s) prioritizing major venues, with Nominatim fallback."""
-    headers = {"User-Agent": "FamilyPhotoOrganizerWorkbench/3.2"}
+    headers = {"User-Agent": "FamilyPhotoOrganizerWorkbench/3.3"}
     photon_district = ""
     try:
         tag_filter = "&osm_tag=leisure" if prefer_park else _PHOTON_POI_BUILDING_TAGS
@@ -552,7 +585,7 @@ def _default_landmark_lookup(lat: float, lon: float, timeout: float = 8.0, prefe
 
 
 class CachedReverseGeocoder:
-    """Persistent grid-cached reverse geocoder (~110m precision, cache v4)."""
+    """Persistent grid-cached reverse geocoder (~110m precision, cache v5)."""
 
     def __init__(
         self,
@@ -569,21 +602,21 @@ class CachedReverseGeocoder:
             try:
                 loaded = read_json(self.cache_path)
                 if isinstance(loaded, dict):
-                    # Keep only v4 entries to auto-refresh legacy v2/v3 lookups
+                    # Keep only v5 entries to auto-refresh legacy v2/v3/v4 lookups
                     self._cache = {
                         str(k): str(v)
                         for k, v in loaded.items()
-                        if str(k).startswith("v4:") and str(v) and not is_road_or_address_only(str(v))
+                        if str(k).startswith("v5:") and str(v) and not is_road_or_address_only(str(v))
                     }
             except Exception:
                 self._cache = {}
 
     @staticmethod
-    def _grid_key(lat: float, lon: float, prefix: str = "v4") -> str:
+    def _grid_key(lat: float, lon: float, prefix: str = "v5") -> str:
         return f"{prefix}:{lat:.3f},{lon:.3f}"
 
     def resolve(self, lat: float, lon: float) -> str:
-        key = self._grid_key(lat, lon, "v4")
+        key = self._grid_key(lat, lon, "v5")
         if key in self._cache:
             return self._cache[key]
 
@@ -608,7 +641,7 @@ class CachedReverseGeocoder:
 
     def resolve_park(self, lat: float, lon: float) -> str:
         """Look up specifically for an adjacent park/playground name at this coordinate."""
-        key = self._grid_key(lat, lon, "v4p")
+        key = self._grid_key(lat, lon, "v5p")
         if key in self._cache:
             return self._cache[key]
         if self.lookup_fn is not _default_landmark_lookup:

@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+from typing import Callable
 
 from colab.stages.face_clustering import resolve_item_person_names
 from colab.stages.geocoder import CachedReverseGeocoder
@@ -25,6 +26,7 @@ from colab.stages.preview_planner import reapply_roster_and_rebuild_plan
 from shared.catalog_db import CatalogDB
 from shared.constants import (
     FILE_CATALOG_DB,
+    FILE_VEHICLE_ROSTER,
     FOLDER_DAILY,
     FOLDER_DAILY_GROUP_SUBDIR,
     FOLDER_PEOPLE_HIGHLIGHTS,
@@ -32,6 +34,7 @@ from shared.constants import (
     PARTITION_LIFE_QUARTER,
 )
 from shared.rules_config import OrganizerRules
+from shared.schemas import read_json
 
 
 def _clean_member_dir(name: str) -> str:
@@ -69,11 +72,33 @@ def _prune_empty_dirs(root: Path) -> None:
             pass
 
 
+def _load_local_vehicle_overrides(state_dir: Path | None) -> dict[str, tuple[str, bool]]:
+    if state_dir is None:
+        return {}
+    p = state_dir / FILE_VEHICLE_ROSTER
+    if not p.exists():
+        return {}
+    try:
+        raw = read_json(p)
+        if isinstance(raw, dict):
+            out: dict[str, tuple[str, bool]] = {}
+            for cid, val in raw.items():
+                if isinstance(val, dict):
+                    out[str(cid)] = (str(val.get("name", "")), bool(val.get("confirmed_own_bike", True)))
+                elif isinstance(val, str):
+                    out[str(cid)] = (val, True)
+            return out
+    except Exception:
+        pass
+    return {}
+
+
 def _sync_cached_catalogs_to_local_library(
     lib_root: Path,
     review_cache_root: Path | None,
     rules: OrganizerRules | None,
     refresh_geocoding: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> None:
     """Retroactively apply latest roster & Option A single-home paths to cached batches present in `lib_root`."""
     if rules is None or review_cache_root is None or not review_cache_root.exists():
@@ -83,17 +108,23 @@ def _sync_cached_catalogs_to_local_library(
     if not logs_dir.exists():
         return
 
+    veh_overrides = _load_local_vehicle_overrides(review_cache_root.parent)
+
     geocoder: CachedReverseGeocoder | None = None
     if refresh_geocoding:
-        geo_cache_path = review_cache_root.parent / "geo_cache_v4.json"
+        geo_cache_path = review_cache_root.parent / "geo_cache_v5.json"
         geocoder = CachedReverseGeocoder(geo_cache_path, min_interval_sec=0.35)
 
-    for csv_file in sorted(logs_dir.glob("*_archive_log.csv")):
+    csv_files = sorted(logs_dir.glob("*_archive_log.csv"))
+    for idx_b, csv_file in enumerate(csv_files, start=1):
         batch_id = csv_file.name[: -len("_archive_log.csv")]
         batch_cache_dir = review_cache_root / batch_id
         db_path = batch_cache_dir / FILE_CATALOG_DB
         if not db_path.exists():
             continue
+
+        if progress_cb:
+            progress_cb(f"正在同步本地批次分類與檔名（{idx_b}/{len(csv_files)}）：{batch_id}")
 
         rel_to_persons: dict[str, list[str]] = {}
         rel_to_target: dict[str, tuple[str, str, str, str]] = {}
@@ -106,6 +137,7 @@ def _sync_cached_catalogs_to_local_library(
                 batch_cache_dir,
                 rules,
                 batch_id=batch_id,
+                vehicle_cluster_overrides=veh_overrides,
                 geocoder=geocoder,
             )
             db.upsert_items(items)
@@ -189,6 +221,7 @@ def rebuild_people_highlight_hardlinks(
     rules: OrganizerRules | None = None,
     review_cache_root: Path | None = None,
     refresh_geocoding: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
     """Enforce Option A Zero-Duplication Single-Home routing on `local_final_library_root` (no duplicate links!)."""
     lib_root = local_final_library_root.resolve()
@@ -210,6 +243,7 @@ def rebuild_people_highlight_hardlinks(
         review_cache_root,
         rules,
         refresh_geocoding=refresh_geocoding,
+        progress_cb=progress_cb,
     )
 
     allowed_members: set[str] | None = None

@@ -12,12 +12,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
+from typing import Callable
 
 from shared.constants import (
     FOLDER_PEOPLE_HIGHLIGHTS,
     SUPPORTED_MEDIA_EXTENSIONS,
     is_android_trash_path,
 )
+
+AuditProgressCallback = Callable[[int, int, str], None]
 
 
 @dataclass
@@ -43,12 +46,15 @@ def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
     return h.hexdigest()
 
 
-def index_library_sha256(new_library_root: Path) -> set[str]:
+def index_library_sha256(
+    new_library_root: Path,
+    progress_cb: AuditProgressCallback | None = None,
+) -> set[str]:
     """Collect SHA-256 of all physical media files in `new_library_root` (skipping `00_人物成長集錦` hardlinks)."""
     root = new_library_root.resolve()
     if not root.exists():
         return set()
-    hashes: set[str] = set()
+    lib_files: list[Path] = []
     for p in root.rglob("*"):
         if not p.is_file():
             continue
@@ -57,7 +63,14 @@ def index_library_sha256(new_library_root: Path) -> set[str]:
             continue
         if p.suffix.lower() not in SUPPORTED_MEDIA_EXTENSIONS:
             continue
+        lib_files.append(p)
+
+    hashes: set[str] = set()
+    total = len(lib_files)
+    for idx, p in enumerate(lib_files, start=1):
         hashes.add(_sha256_file(p))
+        if progress_cb and (idx % 20 == 0 or idx == total):
+            progress_cb(idx, total, f"索引新相簿庫指紋 ({idx}/{total})")
     return hashes
 
 
@@ -65,6 +78,7 @@ def audit_old_source_safe_to_delete(
     old_source_dir: Path,
     new_library_root: Path,
     known_emptied_trash_hashes: set[str] | None = None,
+    progress_cb: AuditProgressCallback | None = None,
 ) -> SafetyAuditReport:
     """Verify every unique media file in `old_source_dir` has landed safely in `new_library_root`."""
     src_root = old_source_dir.resolve()
@@ -74,16 +88,11 @@ def audit_old_source_safe_to_delete(
     if src_root == lib_root or lib_root in src_root.parents or src_root in lib_root.parents:
         raise ValueError("舊來源資料夾與新總相簿庫路徑不可互相重疊！")
 
-    library_hashes = index_library_sha256(lib_root)
+    library_hashes = index_library_sha256(lib_root, progress_cb=progress_cb)
     if known_emptied_trash_hashes:
         library_hashes |= known_emptied_trash_hashes
 
-    seen_src_hashes: set[str] = set()
-    total_files = 0
-    dup_files = 0
-    dup_bytes = 0
-    missing_paths: list[str] = []
-
+    src_candidates: list[tuple[Path, str]] = []
     for p in sorted(src_root.rglob("*")):
         if not p.is_file():
             continue
@@ -92,8 +101,15 @@ def audit_old_source_safe_to_delete(
             continue
         if p.suffix.lower() not in SUPPORTED_MEDIA_EXTENSIONS:
             continue
+        src_candidates.append((p, rel))
 
-        total_files += 1
+    seen_src_hashes: set[str] = set()
+    total_files = len(src_candidates)
+    dup_files = 0
+    dup_bytes = 0
+    missing_paths: list[str] = []
+
+    for idx, (p, rel) in enumerate(src_candidates, start=1):
         fsize = p.stat().st_size
         sha = _sha256_file(p)
 
@@ -105,6 +121,9 @@ def audit_old_source_safe_to_delete(
 
         if sha not in library_hashes:
             missing_paths.append(rel)
+
+        if progress_cb and (idx % 15 == 0 or idx == total_files):
+            progress_cb(idx, total_files, f"核對舊檔 SHA-256 ({idx}/{total_files})：{p.name}")
 
     verified_unique = sum(1 for h in seen_src_hashes if h in library_hashes)
     is_safe = len(missing_paths) == 0 and total_files > 0

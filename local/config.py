@@ -49,8 +49,8 @@ class LocalConfig:
     auto_open_colab_after_upload: bool = False
     daily_download_warn_gb: float = DEFAULT_DAILY_WARN_GB
     daily_download_soft_cap_gb: float = DEFAULT_DAILY_SOFT_CAP_GB
-    rclone_transfers: int = 4
-    rclone_checkers: int = 8
+    rclone_transfers: int = 6
+    rclone_checkers: int = 12
     rclone_bwlimit: str = ""
 
     def remote_root(self) -> str:

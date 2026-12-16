@@ -23,6 +23,7 @@ from shared.constants import (
     BYTES_PER_GB,
     DIR_THUMBS,
     DIR_THUMBS_FACES,
+    DIR_THUMBS_VEHICLES,
     FILE_ARCHIVED_FLAG,
     FILE_ARCHIVE_LOG_CSV,
     FILE_CATALOG_DB,
@@ -154,19 +155,22 @@ class RcloneSyncClient:
             return True, "重新授權成功！"
         return False, f"重新授權未完成（exit code {rc}）。"
 
-    def _base_copy_args(self) -> list[str]:
+    def _base_copy_args(self, fast_list: bool = False) -> list[str]:
         exe = self._resolve_rclone_exe() or self.config.rclone_executable
         args = [
             exe,
             "copy",
-            f"--transfers={self.config.rclone_transfers}",
-            f"--checkers={self.config.rclone_checkers}",
+            f"--transfers={max(4, self.config.rclone_transfers)}",
+            f"--checkers={max(8, self.config.rclone_checkers)}",
+            "--drive-chunk-size=64M",
             "--retries=5",
             "--low-level-retries=10",
-            "--stats=5s",
+            "--stats=1s",
             "--stats-one-line",
             "--stats-log-level=NOTICE",
         ]
+        if fast_list:
+            args.append("--fast-list")
         if self.config.rclone_bwlimit.strip():
             args.append(f"--bwlimit={self.config.rclone_bwlimit.strip()}")
         return args
@@ -457,8 +461,34 @@ class RcloneSyncClient:
                 )
         return results
 
+    def download_light_metadata_bundle(self, batch_id: str, local_cache_root: Path) -> Path:
+        """Fast (~2s) post-Colab sync of catalog.db + face/vehicle rosters WITHOUT hundreds of grid thumbs!"""
+        remote_work = self.config.remote_working(batch_id)
+        dest_dir = local_cache_root / batch_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = self._base_copy_args()
+        for inc in (
+            FILE_CATALOG_DB,
+            FILE_PREVIEW_SUMMARY,
+            FILE_REVIEW_OVERRIDES,
+            FILE_FACE_DISCOVERY,
+            FILE_VEHICLE_DISCOVERY,
+            FILE_ARCHIVE_LOG_CSV,
+            FILE_ARCHIVED_FLAG,
+            "batch_final_files.txt",
+            FILE_STATUS,
+            FILE_DONE_FLAG,
+            f"{DIR_THUMBS_FACES}/**",
+            f"{DIR_THUMBS_VEHICLES}/**",
+        ):
+            cmd.extend(["--include", inc])
+        cmd.extend([remote_work, str(dest_dir)])
+        self._run_capture(cmd, timeout=90)
+        return dest_dir
+
     def download_review_bundle(self, batch_id: str, local_cache_root: Path) -> Path:
-        """Download lightweight catalog.db, discovery rosters, summary, overrides, and thumbs/."""
+        """On-demand full preview bundle download (including `thumbs/grid` & `thumbs/compare` for Spot-Check UI)."""
         snap = self.tracker.get_today_snapshot()
         if snap.is_download_capped:
             raise RuntimeError(
@@ -470,7 +500,7 @@ class RcloneSyncClient:
         dest_dir.mkdir(parents=True, exist_ok=True)
         before_bytes = sum(p.stat().st_size for p in dest_dir.rglob("*") if p.is_file())
 
-        cmd = self._base_copy_args()
+        cmd = self._base_copy_args(fast_list=True)
         for inc in (
             FILE_CATALOG_DB,
             FILE_PREVIEW_SUMMARY,
@@ -488,7 +518,7 @@ class RcloneSyncClient:
         remaining_gb = max(1.0, snap.remaining_download_gb)
         cmd.extend([f"--max-transfer={int(remaining_gb)}G", "--cutoff-mode=soft", remote_work, str(dest_dir)])
 
-        self._log(f"下載輕量預覽與人臉點名包（{batch_id}）至 {dest_dir}...")
+        self._log(f"下載抽查縮圖與點名包（{batch_id}）至 {dest_dir}...")
         rc = self._run_streamed(cmd)
 
         after_bytes = sum(p.stat().st_size for p in dest_dir.rglob("*") if p.is_file())
@@ -683,9 +713,8 @@ class RcloneSyncClient:
 
     def get_final_library_stats(self) -> tuple[int, int, list[str]]:
         exe = self._resolve_rclone_exe() or self.config.rclone_executable
-        self.merge_duplicate_drive_folders()
         remote_lib = self.config.remote_final_library()
-        proc_size = self._run_capture([exe, "size", "--json", remote_lib], timeout=60)
+        proc_size = self._run_capture([exe, "size", "--fast-list", "--json", remote_lib], timeout=60)
         count, total_bytes = 0, 0
         if proc_size.returncode == 0 and proc_size.stdout.strip():
             try:
@@ -715,7 +744,7 @@ class RcloneSyncClient:
         return dest
 
     def download_final_library(self, local_dest_dir: Path, enforce_daily_cap: bool = True) -> Path:
-        """Resumable batch download of cloud final_library/ to local hard drive under ~750 GB/day guardrail."""
+        """Resumable high-speed download of cloud final_library/ to local hard drive under ~750 GB/day guardrail."""
         snap = self.tracker.get_today_snapshot()
         if enforce_daily_cap and snap.is_download_capped:
             raise RuntimeError(
@@ -723,11 +752,11 @@ class RcloneSyncClient:
                 f"（Drive 單日上限約 750 GB），請明日再續傳。"
             )
 
-        self.merge_duplicate_drive_folders()
         local_dest_dir.mkdir(parents=True, exist_ok=True)
+        self._log("正在掃描本機已下載檔案以計算增量差異...")
         before_bytes = sum(p.stat().st_size for p in local_dest_dir.rglob("*") if p.is_file())
 
-        cmd = self._base_copy_args()
+        cmd = self._base_copy_args(fast_list=True)
         if enforce_daily_cap:
             remaining_gb = max(1.0, snap.remaining_download_gb)
             cmd.extend([f"--max-transfer={int(remaining_gb)}G", "--cutoff-mode=soft"])
@@ -736,7 +765,7 @@ class RcloneSyncClient:
             )
         cmd.extend([self.config.remote_final_library(), str(local_dest_dir)])
 
-        self._log(f"開始增量下載分類相簿庫 {self.config.remote_final_library()} → {local_dest_dir}（100% 重複檔已排除）...")
+        self._log(f"開始高速增量下載分類相簿庫 {self.config.remote_final_library()} → {local_dest_dir}（排除 100% 重複檔）...")
         rc = self._run_streamed(cmd)
 
         after_bytes = sum(p.stat().st_size for p in local_dest_dir.rglob("*") if p.is_file())

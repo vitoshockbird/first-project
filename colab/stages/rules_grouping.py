@@ -247,7 +247,34 @@ def run_rules_and_grouping_stage(
             item.vehicle_name = best_bike
             item.vehicle_tier = 2
 
-    # 3. Anti-Bike-Show Check & Visual+Temporal Ownership Clustering for Unmatched Two-Wheelers
+    # 3. Anti-Bike-Show & Anti-Background-Scooter Check + Visual/Temporal Ownership Clustering
+    # Pre-check coarse 1-hour windows: ignore small background scooters (< 18% frame area) inside family/kid outings!
+    all_dated_candidates = sorted(
+        [it for it in items if not it.is_exact_dup and not it.is_near_dup and not it.is_screenshot],
+        key=lambda x: (x.taken_at or "9999", x.relative_path),
+    )
+
+    def _is_incidental_background_scooter(cand: MediaItem) -> bool:
+        if cand.yolo_vehicle_area_ratio >= 0.20:
+            return False
+        # If this shot itself has recognized/detected family faces and bike is < 20% of frame, bike is background
+        if cand.face_count > 0 and cand.yolo_vehicle_area_ratio < 0.18:
+            return True
+        c_dt = _parse_dt(cand.taken_at)
+        if c_dt is None:
+            return False
+        peers = [
+            p
+            for p in all_dated_candidates
+            if (p_dt := _parse_dt(p.taken_at)) is not None and abs((p_dt - c_dt).total_seconds()) <= 3600.0
+        ]
+        if len(peers) >= 4:
+            face_peers = sum(1 for p in peers if p.face_count > 0)
+            hero_bike_peers = sum(1 for p in peers if p.yolo_has_vehicle and p.yolo_vehicle_area_ratio >= 0.20)
+            if face_peers >= 2 and hero_bike_peers == 0:
+                return True
+        return False
+
     unmatched_vehicles = [
         it
         for it in items
@@ -256,6 +283,7 @@ def run_rules_and_grouping_stage(
         and not it.is_screenshot
         and it.vehicle_tier == 0
         and _yolo_qualifies_vehicle(it, rules)
+        and not _is_incidental_background_scooter(it)
     ]
     unmatched_vehicles.sort(key=lambda x: (x.taken_at or "9999", x.relative_path))
 
@@ -408,6 +436,7 @@ def run_rules_and_grouping_stage(
 
     dated_kept.sort(key=lambda pair: (pair[0], pair[1].relative_path))
     gap_secs = rules.gap_hours_new_trip * 3600.0
+    no_gps_gap_secs = min(gap_secs, 2.5 * 3600.0)
     spatial_split_meters = 420.0
     ev_seq = 0
     current_ev_id = ""
@@ -420,6 +449,7 @@ def run_rules_and_grouping_stage(
             it.event_group_id = ""
             saw_home_since_last_outing = True
             prev_dt = dt
+            prev_gps = None
             continue
 
         cur_gps = (it.lat, it.lon) if (it.lat is not None and it.lon is not None) else None
@@ -429,10 +459,14 @@ def run_rules_and_grouping_stage(
         elif saw_home_since_last_outing:
             need_new_group = True
         else:
-            same_day = dt.date() == prev_dt.date()
-            if not same_day and (dt - prev_dt).total_seconds() > gap_secs:
+            delta_secs = (dt - prev_dt).total_seconds()
+            if delta_secs > gap_secs:
                 need_new_group = True
-            elif same_day and cur_gps is not None and prev_gps is not None:
+            elif (cur_gps is None or prev_gps is None) and delta_secs >= no_gps_gap_secs:
+                # Prevent no-GPS home evening shots (e.g. bath 4.7h later) or next-morning indoor museum shots
+                # (e.g. 11.8h after a midnight ride) from being absorbed into an unrelated outing!
+                need_new_group = True
+            elif cur_gps is not None and prev_gps is not None:
                 if haversine_meters(prev_gps[0], prev_gps[1], cur_gps[0], cur_gps[1]) >= spatial_split_meters:
                     need_new_group = True
 
@@ -440,6 +474,7 @@ def run_rules_and_grouping_stage(
             ev_seq += 1
             current_ev_id = f"EVT_{dt.strftime('%Y%m%d')}_{ev_seq:03d}"
             saw_home_since_last_outing = False
+            prev_gps = None
 
         it.event_group_id = current_ev_id
         prev_dt = dt
