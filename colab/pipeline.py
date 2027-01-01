@@ -246,7 +246,7 @@ def run_batch(
                 flush_progress(STAGE_SCAN_METADATA, 0, len(items), "", eta)
 
                 def on_s1(done: int, total: int, curr: str) -> None:
-                    eta.tick()
+                    eta.tick(done)
                     flush_progress(STAGE_SCAN_METADATA, done, total, curr, eta)
 
                 items = run_scan_metadata_stage(
@@ -291,7 +291,7 @@ def run_batch(
                 flush_progress(STAGE_YOLO_VEHICLES, 0, len(items), "", eta)
 
                 def on_s3(done: int, total: int, curr: str) -> None:
-                    eta.tick()
+                    eta.tick(done)
                     flush_progress(STAGE_YOLO_VEHICLES, done, total, curr, eta)
 
                 items, yolo_ok = run_yolo_vehicles_stage(
@@ -318,7 +318,7 @@ def run_batch(
                 flush_progress(STAGE_FACE_CLUSTERING, 0, len(items), "", eta_f)
 
                 def on_s3b(done: int, total: int, curr: str) -> None:
-                    eta_f.tick()
+                    eta_f.tick(done)
                     flush_progress(STAGE_FACE_CLUSTERING, done, total, curr, eta_f)
 
                 items, face_clusters = run_face_clustering_stage(
@@ -371,7 +371,7 @@ def run_batch(
                 flush_progress(STAGE_VLM_ENRICHMENT, 0, len(items), "", eta_s5)
 
                 def on_s5(done: int, total: int, curr: str) -> None:
-                    eta_s5.tick()
+                    eta_s5.tick(done)
                     flush_progress(STAGE_VLM_ENRICHMENT, done, total, curr, eta_s5)
 
                 items, vlm_ok = run_vlm_enrichment_stage(

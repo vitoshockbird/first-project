@@ -107,7 +107,16 @@ def _build_insightface_detector(models_dir: Path, device: str) -> FaceDetectorFn
     root_dir = models_dir / "insightface"
     root_dir.mkdir(parents=True, exist_ok=True)
     try:
-        app = FaceAnalysis(name="buffalo_l", root=str(root_dir), providers=providers)
+        # Load ONLY detection + recognition (skip 3 unused models: 1k3d68, 2d106det, genderage -> ~2.5x faster!)
+        try:
+            app = FaceAnalysis(
+                name="buffalo_l",
+                root=str(root_dir),
+                providers=providers,
+                allowed_modules=["detection", "recognition"],
+            )
+        except TypeError:
+            app = FaceAnalysis(name="buffalo_l", root=str(root_dir), providers=providers)
         ctx_id = 0 if device == "cuda" else -1
         app.prepare(ctx_id=ctx_id, det_size=(640, 640))
     except Exception:
@@ -283,6 +292,20 @@ def run_face_clustering_stage(
         except Exception:
             pass
 
+    # Also reload any batch-level face_discovery.json from an interrupted S3b run
+    batch_disc_path = working_dir / FILE_FACE_DISCOVERY
+    if batch_disc_path.exists():
+        try:
+            raw_bdisc = read_json(batch_disc_path)
+            if isinstance(raw_bdisc, list):
+                for entry in raw_bdisc:
+                    if isinstance(entry, dict) and entry.get("cluster_id"):
+                        fc = FaceClusterInfo.from_dict(entry)
+                        if fc.cluster_id not in clusters_by_id:
+                            clusters_by_id[fc.cluster_id] = fc
+        except Exception:
+            pass
+
     if face_detector is None:
         face_detector = _build_insightface_detector(models_dir, runtime_info.device)
 
@@ -300,8 +323,16 @@ def run_face_clustering_stage(
             next_seq = max(next_seq, int(cid[5:]) + 1)
 
     sim_thresh = rules.face_match_cosine_threshold
+    newly_processed = 0
 
     for idx, item in enumerate(candidates, start=1):
+        # True mid-stage resume: skip items already face-clustered before a Colab disconnect!
+        if item.s3b_face_done:
+            if (idx % (chunk_size * 4) == 0 or idx == total) and on_progress:
+                on_progress(idx, total, item.relative_path)
+            continue
+
+        newly_processed += 1
         try:
             takeout_people = [str(x) for x in json.loads(item.takeout_people_json or "[]") if x]
         except Exception:
@@ -394,7 +425,16 @@ def run_face_clustering_stage(
         item.s3b_face_done = True
 
         if idx % chunk_size == 0 or idx == total:
-            release_memory()
+            if newly_processed % (chunk_size * 6) == 0:
+                release_memory()
+                # Checkpoint discovered face clusters incrementally so mid-stage resume preserves centroids
+                try:
+                    write_json_atomic(
+                        batch_disc_path,
+                        [c.to_dict() for c in clusters_by_id.values()],
+                    )
+                except Exception:
+                    pass
             if on_progress:
                 on_progress(idx, total, item.relative_path)
 

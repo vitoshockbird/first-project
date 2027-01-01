@@ -138,23 +138,29 @@ def get_ephemeral_scratch_dir(batch_id: str) -> Path:
 
 
 class RollingETATracker:
-    """Estimate smooth throughput and ETA using a sliding window of recent items."""
+    """Estimate smooth throughput and ETA using a sliding window of (timestamp, processed) samples."""
 
     def __init__(self, window_size: int = 50) -> None:
-        self._timestamps: deque[float] = deque(maxlen=window_size)
+        self._samples: deque[tuple[float, int]] = deque(maxlen=window_size)
         self._started_at: float = time.monotonic()
+        self._last_processed: int = 0
 
-    def tick(self) -> None:
-        self._timestamps.append(time.monotonic())
+    def tick(self, processed: int | None = None) -> None:
+        if processed is None:
+            self._last_processed += 1
+            processed = self._last_processed
+        else:
+            self._last_processed = processed
+        self._samples.append((time.monotonic(), processed))
 
     def stats(self, processed: int, total: int) -> tuple[float, float | None]:
         """Return (items_per_sec, eta_seconds)."""
         if processed >= total:
             return 0.0, 0.0
         now = time.monotonic()
-        if len(self._timestamps) >= 2:
-            elapsed = self._timestamps[-1] - self._timestamps[0]
-            count = len(self._timestamps) - 1
+        if len(self._samples) >= 2:
+            elapsed = self._samples[-1][0] - self._samples[0][0]
+            count = self._samples[-1][1] - self._samples[0][1]
         else:
             elapsed = now - self._started_at
             count = processed
