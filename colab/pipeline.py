@@ -65,7 +65,7 @@ from shared.schemas import (
 
 
 def discover_ready_batches(drive_project_root: Path) -> list[str]:
-    """Find batches with incoming/<id>/READY.flag that do not yet have working/<id>/DONE.flag."""
+    """Find batches with incoming/<id>/READY.flag that still need analysis or cloud auto-archiving."""
     incoming_root = drive_project_root / DIR_INCOMING
     working_root = drive_project_root / DIR_WORKING
     if not incoming_root.exists():
@@ -74,10 +74,23 @@ def discover_ready_batches(drive_project_root: Path) -> list[str]:
     for batch_dir in sorted(incoming_root.iterdir()):
         if not batch_dir.is_dir():
             continue
-        if (batch_dir / FILE_READY_FLAG).exists() and not (
-            working_root / batch_dir.name / FILE_DONE_FLAG
-        ).exists():
+        if not (batch_dir / FILE_READY_FLAG).exists():
+            continue
+        wdir = working_root / batch_dir.name
+        if (wdir / FILE_ARCHIVED_FLAG).exists():
+            continue
+        if not (wdir / FILE_DONE_FLAG).exists():
             ready.append(batch_dir.name)
+            continue
+        # DONE.flag exists (S6 finished) but ARCHIVED.flag does not: resume if S7 was interrupted mid-run!
+        st_path = wdir / FILE_STATUS
+        if st_path.exists():
+            try:
+                st = read_json(st_path)
+                if isinstance(st, dict) and st.get("state") in ("running", "failed"):
+                    ready.append(batch_dir.name)
+            except Exception:
+                pass
     return ready
 
 
@@ -413,7 +426,7 @@ def run_batch(
                 flush_progress(STAGE_CLOUD_ARCHIVE, 0, len(items), "auto-archive", eta_s7)
 
                 def on_s7(done: int, total: int, curr: str) -> None:
-                    eta_s7.tick()
+                    eta_s7.tick(done)
                     flush_progress(STAGE_CLOUD_ARCHIVE, done, total, curr, eta_s7)
 
                 arch_res = run_cloud_auto_archive_stage(

@@ -598,7 +598,8 @@ class TestV31DualTrackAndRoster(unittest.TestCase):
             self.skipTest("No local .state/review_cache present")
 
         cached_dbs = sorted(cache_root.glob("*/catalog.db"))
-        self.assertGreaterEqual(len(cached_dbs), 1)
+        if not cached_dbs:
+            self.skipTest("No local review_cache batches present (recently cleared)")
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
